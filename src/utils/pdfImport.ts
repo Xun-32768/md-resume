@@ -1,18 +1,14 @@
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import type { FontOptionId, ResumePhoto, ResumeStyle, ResumeTemplateId } from '../types/resume'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
 export interface ParsedPdfResume {
   markdown: string
-  style: Partial<ResumeStyle>
-  photo?: ResumePhoto
   summary: {
-    hasBold: boolean
-    hasLinks: boolean
-    hasPhoto: boolean
-    hasAccentColor: boolean
+    boldCount: number
+    bulletCount: number
+    linkCount: number
   }
 }
 
@@ -27,8 +23,7 @@ interface RawTextPiece {
   isBold: boolean
   isItalic: boolean
   isSerif: boolean
-  isMono: boolean
-  colorHex?: string
+  isSymbolFont: boolean
   linkUrl?: string
 }
 
@@ -42,8 +37,7 @@ interface VisualLine {
   avgFontSize: number
   maxFontSize: number
   boldRatio: number
-  accentColor?: string
-  hasVectorBullet?: boolean
+  hasVectorBullet: boolean
 }
 
 interface LinkBox {
@@ -52,6 +46,16 @@ interface LinkBox {
   x2: number
   y2: number
   url: string
+}
+
+interface FauxBoldSpan {
+  x: number
+  y: number
+}
+
+interface BulletDot {
+  x: number
+  y: number
 }
 
 const SECTION_KEYWORDS = new Set([
@@ -111,17 +115,27 @@ const SECTION_KEYWORDS = new Set([
   'activities',
 ])
 
-const BULLET_CHARS = /^[•·▪▫●○■□◆◇➢➤▸▹►▶❖✦✧➢➤\-–—*]\s*/
-const PURE_BULLET_TOKEN = /^[•·▪▫●○■□◆◇➢➤▸▹►▶❖✦✧\-–—*]$/
+// Standard bullets + Unicode geometric bullets + Private Use Area glyphs (Wingdings/Symbol/icon fonts)
+const BULLET_PREFIX_RE =
+  /^(?:[•·▪▫●○■□◆◇➢➤▸▹►▶❖✦✧‣⁃◦–—\-*]|[\uE000-\uF8FF])\s*/
+const PURE_BULLET_TOKEN_RE =
+  /^(?:[•·▪▫●○■□◆◇➢➤▸▹►▶❖✦✧‣⁃◦\-–—*]|[\uE000-\uF8FF])$/
 const NUMBERED_PREFIX_RE = /^(?:(\d+)[、.)）]|[(（](\d+)[)）])\s*(.+)$/
 const DATE_RANGE_RE =
   /(19|20)\d{2}\s*[./年-]\s*\d{1,2}\s*(月)?(\s*[-~至–—到]+\s*((19|20)\d{2}\s*[./年-]\s*\d{1,2}\s*(月)?|至今|现在|present|now))?/i
 const CONTACT_HINT_RE =
   /(@|\b1[3-9]\d[\d-\s]{7,11}\b|电话|手机|邮箱|微信|求职意向|意向岗位|github\.com|gitee\.com|linkedin|现居|城市|籍贯|年龄|学历|男|女|\d{2}岁)/i
-const SENTENCE_END_RE = /[。！？.!?；;：:]$/
+const SENTENCE_END_RE = /[。！？.!?；;]$/
+// Chinese resume bullet lead-in like "项目背景：..." or "SAP 账务处理与月度月结：..."
+const LABEL_COLON_RE = /^([\u4e00-\u9fa5A-Za-z0-9/（）()&·\s]{2,20})[：:](?!\/\/)\s*(.+)$/
+// Excluded standalone labels that are usually header/education metadata, not experience bullets
+const META_LABEL_RE =
+  /^(求职意向|意向岗位|求职方向|主修课程|核心课程|专业课程|GPA|绩点|电话|手机|邮箱|地址|现居|籍贯|政治面貌|出生年月|学历|学校|专业|姓名|性别)$/i
 
 /**
- * Parse a local PDF file in the browser and reconstruct rich Resume Markdown + theme style + embedded photo.
+ * Parse a local PDF file in the browser into clean Markdown,
+ * focusing accurately on bold text, bullet points, headings, links, and multi-column rows.
+ * Does NOT extract or modify personal photos.
  */
 export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
   const arrayBuffer = await file.arrayBuffer()
@@ -129,20 +143,12 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
   const pdf = await loadingTask.promise
 
   const allLines: VisualLine[] = []
-  let extractedPhoto: ResumePhoto | undefined
-  let page1Width = 595
-  let serifChars = 0
-  let sansChars = 0
-  let monoChars = 0
-  let hasAnyBold = false
-  let hasAnyLinks = false
+  let linkCount = 0
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
     const page = await pdf.getPage(pageNum)
     const viewport = page.getViewport({ scale: 1 })
     const pageWidth = viewport.width || 595
-    const pageHeight = viewport.height || 842
-    if (pageNum === 1) page1Width = pageWidth
 
     const [textContent, annotations, opList] = await Promise.all([
       page.getTextContent(),
@@ -150,7 +156,7 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
       page.getOperatorList().catch(() => null),
     ])
 
-    // 1. Extract link annotations on this page
+    // 1. Extract clickable link annotations
     const linkBoxes: LinkBox[] = []
     for (const ann of annotations as Array<Record<string, unknown>>) {
       if (ann?.subtype === 'Link' && typeof ann.url === 'string' && Array.isArray(ann.rect)) {
@@ -165,23 +171,15 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
       }
     }
 
-    // 2. Analyze operator list for text colors, vector bullet dots, and embedded photo (page 1)
+    // 2. Analyze operator list strictly for faux-bold (Tr=2) and vector bullet dots
     const opInfo = opList
-      ? await analyzeOperatorList(opList, page, pageNum === 1 && !extractedPhoto, pageWidth, pageHeight)
-      : {
-          coloredRuns: [] as Array<{ y: number; color: string; weight: number }>,
-          bulletDots: [] as Array<{ x: number; y: number }>,
-          photo: undefined,
-        }
+      ? analyzeOperatorList(opList)
+      : { fauxBoldSpans: [] as FauxBoldSpan[], bulletDots: [] as BulletDot[] }
 
-    if (pageNum === 1 && opInfo.photo) {
-      extractedPhoto = opInfo.photo
-    }
-
-    // 3. Build font metadata cache using both textContent.styles and page.commonObjs
+    // 3. Inspect loaded font metadata for bold/italic/serif/symbol detection
     const fontMetaCache = new Map<
       string,
-      { isBold: boolean; isItalic: boolean; isSerif: boolean; isMono: boolean }
+      { isBold: boolean; isItalic: boolean; isSerif: boolean; isSymbolFont: boolean }
     >()
     const stylesMap = (textContent.styles || {}) as Record<
       string,
@@ -192,45 +190,68 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
       const cached = fontMetaCache.get(fontName)
       if (cached) return cached
 
-      let realName = fontName
+      let combinedName = fontName
       const styleEntry = stylesMap[fontName]
       if (styleEntry?.fontFamily) {
-        realName += ' ' + styleEntry.fontFamily
+        combinedName += ' ' + styleEntry.fontFamily
       }
+
+      let isBold = false
+      let isItalic = false
+
       try {
-        const fontObj = page.commonObjs.get(fontName) as
-          | { name?: string; bold?: boolean; italic?: boolean; black?: boolean }
-          | undefined
-        if (fontObj?.name) realName += ' ' + fontObj.name
-        const lower = realName.toLowerCase()
-        const isBold =
-          Boolean(fontObj?.bold || fontObj?.black) ||
-          /(bold|semibold|demibold|demi|heavy|black|medium|simhei|heiti|stheit|pingfangsc-semibold|pingfangsc-medium|noto.*-b|sourcehan.*-b|w6|w7|w8|\bbd\b|_b\b|-b\b)/i.test(
-            lower
-          )
-        const isItalic =
-          Boolean(fontObj?.italic) || /(italic|oblique|\bit\b|_i\b|-i\b)/i.test(lower)
-        const isMono = /(mono|consolas|courier|menlo|jetbrains|fira code)/i.test(lower)
-        const isSerif =
-          !isMono && /(serif|song|simsun|stsong|fangsong|ming|georgia|times|cambria|kaiti)/i.test(lower)
-        const meta = { isBold, isItalic, isSerif, isMono }
-        fontMetaCache.set(fontName, meta)
-        return meta
-      } catch {
-        const lower = realName.toLowerCase()
-        const meta = {
-          isBold: /(bold|semibold|heavy|black|medium|simhei|heiti)/i.test(lower),
-          isItalic: /(italic|oblique)/i.test(lower),
-          isMono: /(mono|courier|consolas)/i.test(lower),
-          isSerif: /(serif|song|simsun|times|georgia)/i.test(lower),
+        if (page.commonObjs.has(fontName)) {
+          const fontObj = page.commonObjs.get(fontName) as
+            | {
+                name?: string
+                loadedName?: string
+                bold?: boolean
+                black?: boolean
+                italic?: boolean
+                cssFontInfo?: { fontFamily?: string; fontWeight?: string | number; italicAngle?: number }
+              }
+            | undefined
+          if (fontObj) {
+            if (fontObj.name) combinedName += ' ' + fontObj.name
+            if (fontObj.cssFontInfo?.fontFamily) combinedName += ' ' + fontObj.cssFontInfo.fontFamily
+            if (fontObj.bold || fontObj.black) isBold = true
+            if (fontObj.italic || (fontObj.cssFontInfo?.italicAngle && fontObj.cssFontInfo.italicAngle !== 0)) {
+              isItalic = true
+            }
+            const fw = fontObj.cssFontInfo?.fontWeight
+            if (fw !== undefined) {
+              const numWeight = Number(fw)
+              if ((!Number.isNaN(numWeight) && numWeight >= 600) || /bold|heavy|black|semibold|demi/i.test(String(fw))) {
+                isBold = true
+              }
+            }
+          }
         }
-        fontMetaCache.set(fontName, meta)
-        return meta
+      } catch {
+        // ignore commonObjs access failures
       }
+
+      const lower = combinedName.toLowerCase()
+      if (
+        /(bold|semibold|demibold|demi|heavy|black|extrabold|ultrabold|simhei|heiti|stheit|msyhbd|msyh-bold|simsunb|simsun,bold|pingfangsc-semibold|pingfangsc-medium|noto.*-b|sourcehan.*-b|w6|w7|w8|w9|\bbd\b|_b\b|-b\b|,b\b|700|800|900)/i.test(
+          lower
+        )
+      ) {
+        isBold = true
+      }
+      if (/(italic|oblique|\bit\b|_i\b|-i\b)/i.test(lower)) {
+        isItalic = true
+      }
+      const isSymbolFont = /(symbol|wingding|webding|dingbat|zapfdingbats|fontawesome|iconfont)/i.test(lower)
+      const isSerif = /(serif|song|simsun|stsong|fangsong|ming|georgia|times|cambria|kaiti)/i.test(lower)
+
+      const meta = { isBold, isItalic, isSerif, isSymbolFont }
+      fontMetaCache.set(fontName, meta)
+      return meta
     }
 
-    // 4. Extract text pieces with full typography metadata
-    const pieces: RawTextPiece[] = []
+    // 4. Extract raw text pieces
+    const rawPieces: RawTextPiece[] = []
     for (const item of textContent.items) {
       if (!('str' in item)) continue
       const str = item.str
@@ -244,34 +265,26 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
       const fontName = String(item.fontName || '')
       const meta = getFontMeta(fontName)
 
-      const charLen = str.trim().length
-      if (meta.isMono) monoChars += charLen
-      else if (meta.isSerif) serifChars += charLen
-      else sansChars += charLen
-      if (meta.isBold) hasAnyBold = true
+      // Check faux bold from PDF Text Rendering Mode (Tr=2 Fill+Stroke)
+      const hasFauxBold = opInfo.fauxBoldSpans.some(
+        (span) =>
+          Math.abs(span.y - y) <= Math.max(4, fontSize * 0.5) &&
+          Math.abs(span.x - x) <= Math.max(12, width + 12)
+      )
 
-      // Match link annotation covering piece center
+      // Match clickable link box
       const cx = x + width / 2
       const cy = y + height * 0.35
       let linkUrl: string | undefined
       for (const box of linkBoxes) {
         if (cx >= box.x1 - 2 && cx <= box.x2 + 2 && cy >= box.y1 - 3 && cy <= box.y2 + 3) {
           linkUrl = box.url
-          hasAnyLinks = true
+          linkCount++
           break
         }
       }
 
-      // Match chromatic color by vertical position (no cursor drift)
-      let colorHex: string | undefined
-      for (const run of opInfo.coloredRuns) {
-        if (Math.abs(run.y - y) <= Math.max(5, fontSize * 0.6)) {
-          colorHex = run.color
-          break
-        }
-      }
-
-      pieces.push({
+      rawPieces.push({
         str,
         x,
         y,
@@ -279,16 +292,21 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
         height,
         fontSize,
         fontName,
-        isBold: meta.isBold,
+        isBold: meta.isBold || hasFauxBold,
         isItalic: meta.isItalic,
         isSerif: meta.isSerif,
-        isMono: meta.isMono,
-        colorHex,
+        isSymbolFont: meta.isSymbolFont,
         linkUrl,
       })
     }
 
-    // 5. Detect 2-column sidebar layout vs standard single-column flow
+    // 5. Detect & deduplicate double-strike faux bold (Word/WPS draws SimSun bold twice with ~0.3pt offset!)
+    const pieces = mergeDoubleStrikeBold(rawPieces)
+
+    // 6. Infer font-contrast bold: when body is predominantly Serif (e.g. SimSun) and inline runs switch to Sans (e.g. SimHei/YaHei)
+    applyFontContrastBold(pieces)
+
+    // 7. Split 2-column sidebar PDF if present, then group into visual lines
     const orderedGroups = splitTwoColumnIfDetected(pieces, pageWidth)
     for (const groupPieces of orderedGroups) {
       const groupLines = buildVisualLines(groupPieces, pageNum, pageWidth, opInfo.bulletDots)
@@ -300,104 +318,47 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
     throw new Error('未能从该 PDF 中提取到文字内容（可能是纯图片或扫描件 PDF）。')
   }
 
-  // 6. Compute document typography statistics (body font size, normal line gap, accent color)
   const bodyFontSize = estimateBodyFontSize(allLines)
   const normalLineGap = estimateNormalLineGap(allLines, bodyFontSize)
-  const accentColor = detectDominantAccentColor(allLines, bodyFontSize)
-
-  // Check if H1 looks centered -> 'classic' template, else 'modern'
-  let detectedTemplate: ResumeTemplateId = 'modern'
-  const firstLine = allLines[0]
-  if (firstLine && firstLine.page === 1) {
-    const center = (firstLine.xMin + firstLine.xMax) / 2
-    const pageCenter = page1Width / 2
-    if (Math.abs(center - pageCenter) <= page1Width * 0.1 && firstLine.xMax - firstLine.xMin < page1Width * 0.55) {
-      detectedTemplate = 'classic'
-    }
-  }
-
-  // Infer font family
-  let detectedFont: FontOptionId = 'noto-sans'
-  const totalFontChars = serifChars + sansChars + monoChars || 1
-  if (monoChars / totalFontChars > 0.55) {
-    detectedFont = 'mono-tech'
-  } else if (serifChars / totalFontChars > 0.45) {
-    detectedFont = 'noto-serif'
-  }
-
-  // Infer readable web fontSize (12–16px) & lineHeight (1.35–1.9)
-  const mappedFontSize = Math.round(Math.min(16, Math.max(12.5, bodyFontSize * 1.28)) * 2) / 2
-  const rawLineRatio = normalLineGap / Math.max(8, bodyFontSize)
-  const mappedLineHeight =
-    Math.round(Math.min(1.9, Math.max(1.35, Number.isFinite(rawLineRatio) ? rawLineRatio : 1.6)) * 20) / 20
-
-  // 7. Reconstruct rich structured Markdown
   const markdown = reconstructMarkdown(allLines, bodyFontSize, normalLineGap)
 
-  const style: Partial<ResumeStyle> = {
-    template: detectedTemplate,
-    fontFamily: detectedFont,
-    fontSize: mappedFontSize,
-    lineHeight: mappedLineHeight,
-  }
-  if (accentColor) {
-    style.accentColor = accentColor
-  }
+  const boldCount = (markdown.match(/\*\*[^*\n]+\*\*/g) || []).length
+  const bulletCount = (markdown.match(/^(?:- |\d+\. )/gm) || []).length
 
   return {
     markdown,
-    style,
-    photo: extractedPhoto,
     summary: {
-      hasBold: hasAnyBold,
-      hasLinks: hasAnyLinks,
-      hasPhoto: Boolean(extractedPhoto),
-      hasAccentColor: Boolean(accentColor),
+      boldCount,
+      bulletCount,
+      linkCount,
     },
   }
 }
 
-/**
- * Backward-compatible helper returning only the Markdown string.
- */
 export async function parsePdfToMarkdown(file: File): Promise<string> {
   const result = await parsePdfResume(file)
   return result.markdown
 }
 
 // =========================================================
-// Operator List Analysis (Colors + Embedded Portrait Photo)
+// Operator List Analysis: Faux Bold (Tr=2) + Vector Bullet Dots
 // =========================================================
-async function analyzeOperatorList(
-  opList: { fnArray: number[]; argsArray: unknown[][] },
-  page: pdfjsLib.PDFPageProxy,
-  extractPhoto: boolean,
-  pageWidth: number,
-  pageHeight: number
-): Promise<{
-  coloredRuns: Array<{ y: number; color: string; weight: number }>
-  bulletDots: Array<{ x: number; y: number }>
-  photo?: ResumePhoto
-}> {
+function analyzeOperatorList(opList: { fnArray: number[]; argsArray: unknown[][] }): {
+  fauxBoldSpans: FauxBoldSpan[]
+  bulletDots: BulletDot[]
+} {
   const OPS = pdfjsLib.OPS
-  const coloredRuns: Array<{ y: number; color: string; weight: number }> = []
-  const bulletDots: Array<{ x: number; y: number }> = []
-  let currentColor: string | undefined
-  let textMatrixY = 0
-  let textLineY = 0
-  let leading = 0
+  const fauxBoldSpans: FauxBoldSpan[] = []
+  const bulletDots: BulletDot[] = []
 
-  // Track CTM stack to locate painted images on page 1
   const ctmStack: number[][] = []
   let ctm = [1, 0, 0, 1, 0, 0]
-  let bestPhotoCandidate: {
-    name: string
-    x: number
-    y: number
-    w: number
-    h: number
-    score: number
-  } | null = null
+  let textRenderingMode = 0
+  let textMatrixX = 0
+  let textMatrixY = 0
+  let textLineX = 0
+  let textLineY = 0
+  let leading = 0
 
   const multiplyCtm = (m1: number[], m2: number[]): number[] => [
     m1[0] * m2[0] + m1[2] * m2[1],
@@ -407,6 +368,25 @@ async function analyzeOperatorList(
     m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
     m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
   ]
+
+  const toWorld = (px: number, py: number) => ({
+    x: ctm[0] * px + ctm[2] * py + ctm[4],
+    y: ctm[1] * px + ctm[3] * py + ctm[5],
+  })
+
+  const maybeAddBulletBox = (minX: number, minY: number, maxX: number, maxY: number) => {
+    const p1 = toWorld(minX, minY)
+    const p2 = toWorld(maxX, maxY)
+    const bw = Math.abs(p2.x - p1.x)
+    const bh = Math.abs(p2.y - p1.y)
+    // Bullet dots/squares are typically 1.5pt–9.5pt wide & tall and roughly square
+    if (bw >= 1.2 && bw <= 9.5 && bh >= 1.2 && bh <= 9.5) {
+      const ratio = bw / bh
+      if (ratio >= 0.45 && ratio <= 2.2) {
+        bulletDots.push({ x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 })
+      }
+    }
+  }
 
   for (let i = 0; i < opList.fnArray.length; i++) {
     const fn = opList.fnArray[i]
@@ -418,281 +398,119 @@ async function analyzeOperatorList(
       if (ctmStack.length > 0) ctm = ctmStack.pop()!
     } else if (fn === OPS.transform && args.length >= 6) {
       ctm = multiplyCtm(ctm, args.slice(0, 6).map(Number))
+    } else if (fn === OPS.setTextRenderingMode && args.length >= 1) {
+      textRenderingMode = Number(args[0]) || 0
     } else if (fn === OPS.beginText) {
+      textMatrixX = 0
       textMatrixY = 0
+      textLineX = 0
       textLineY = 0
     } else if (fn === OPS.setTextMatrix && args.length >= 6) {
+      textMatrixX = Number(args[4]) || 0
       textMatrixY = Number(args[5]) || 0
+      textLineX = textMatrixX
       textLineY = textMatrixY
     } else if (fn === OPS.moveText && args.length >= 2) {
+      textLineX += Number(args[0]) || 0
       textLineY += Number(args[1]) || 0
+      textMatrixX = textLineX
       textMatrixY = textLineY
     } else if (fn === OPS.setLeadingMoveText && args.length >= 2) {
       leading = -(Number(args[1]) || 0)
+      textLineX += Number(args[0]) || 0
       textLineY += Number(args[1]) || 0
+      textMatrixX = textLineX
       textMatrixY = textLineY
     } else if (fn === OPS.setLeading && args.length >= 1) {
       leading = Number(args[0]) || 0
     } else if (fn === OPS.nextLine) {
       textLineY -= leading
+      textMatrixX = textLineX
       textMatrixY = textLineY
-    } else if (fn === OPS.setFillRGBColor && args.length >= 3) {
-      currentColor = rgbToHex(Number(args[0]), Number(args[1]), Number(args[2]))
-    } else if (fn === OPS.setFillGray && args.length >= 1) {
-      const g = Number(args[0])
-      const v = g <= 1 ? Math.round(g * 255) : Math.round(g)
-      currentColor = rgbToHex(v, v, v)
-    } else if (fn === OPS.setFillCMYKColor && args.length >= 4) {
-      const [c, m, y, k] = args.map(Number)
-      const r = Math.round(255 * (1 - c) * (1 - k))
-      const g = Math.round(255 * (1 - m) * (1 - k))
-      const b = Math.round(255 * (1 - y) * (1 - k))
-      currentColor = rgbToHex(r, g, b)
     } else if (
       fn === OPS.showText ||
       fn === OPS.showSpacedText ||
       fn === OPS.nextLineShowText ||
       fn === OPS.nextLineSetSpacingShowText
     ) {
-      if (currentColor && isChromaticAccent(currentColor)) {
-        const worldY = ctm[3] * textMatrixY + ctm[5]
-        coloredRuns.push({ y: worldY, color: currentColor, weight: 1 })
+      // PDF Tr=2 (Fill + Stroke) is the standard way Word/WPS/Chrome simulate bold for CJK fonts
+      if (textRenderingMode === 2 || textRenderingMode === 1) {
+        const w = toWorld(textMatrixX, textMatrixY)
+        fauxBoldSpans.push({ x: w.x, y: w.y })
       }
-    } else if (fn === OPS.constructPath && Array.isArray(args[1])) {
-      // Detect tiny vector bullet shapes (2pt–8pt squares/circles) painted before list lines
-      const coords = args[1] as number[]
-      if (coords.length >= 4 && coords.length <= 24) {
-        let minX = Infinity
-        let maxX = -Infinity
-        let minY = Infinity
-        let maxY = -Infinity
-        for (let k = 0; k + 1 < coords.length; k += 2) {
-          const px = coords[k]
-          const py = coords[k + 1]
-          if (Number.isFinite(px) && Number.isFinite(py)) {
-            const wx = ctm[0] * px + ctm[2] * py + ctm[4]
-            const wy = ctm[1] * px + ctm[3] * py + ctm[5]
-            if (wx < minX) minX = wx
-            if (wx > maxX) maxX = wx
-            if (wy < minY) minY = wy
-            if (wy > maxY) maxY = wy
-          }
-        }
-        const bw = maxX - minX
-        const bh = maxY - minY
-        if (bw >= 1.5 && bw <= 8.5 && bh >= 1.5 && bh <= 8.5) {
-          bulletDots.push({ x: (minX + maxX) / 2, y: (minY + maxY) / 2 })
-        }
+    } else if (fn === OPS.constructPath) {
+      // pdfjs-dist v5: args = [op, [Float32Array], minMax = [minX, minY, maxX, maxY]]
+      const minMax = args[2] as ArrayLike<number> | undefined
+      if (minMax && minMax.length >= 4) {
+        maybeAddBulletBox(minMax[0], minMax[1], minMax[2], minMax[3])
       }
-    } else if (
-      extractPhoto &&
-      (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject)
-    ) {
-      const imgW = Math.hypot(ctm[0], ctm[1])
-      const imgH = Math.hypot(ctm[2], ctm[3])
-      const imgX = ctm[4]
-      const imgY = ctm[5]
-      const aspect = imgW / Math.max(1, imgH)
-
-      // Candidate resume portrait photo: top half of page 1, portrait/square size (42pt–190pt wide)
-      const isTopArea = imgY >= pageHeight * 0.45
-      const isReasonableSize = imgW >= 42 && imgW <= 190 && imgH >= 42 && imgH <= 240
-      const isPortraitOrSquare = aspect >= 0.5 && aspect <= 1.35
-
-      if (isTopArea && isReasonableSize && isPortraitOrSquare && typeof args[0] === 'string') {
-        const score = imgW * imgH
-        if (!bestPhotoCandidate || score > bestPhotoCandidate.score) {
-          bestPhotoCandidate = {
-            name: args[0],
-            x: imgX,
-            y: imgY,
-            w: imgW,
-            h: imgH,
-            score,
-          }
-        }
-      }
-    }
-  }
-
-  let photo: ResumePhoto | undefined
-  if (bestPhotoCandidate) {
-    try {
-      const imgObj = await resolvePageObject(page.objs, bestPhotoCandidate.name, 800)
-      const dataUrl = imageObjectToDataUrl(imgObj)
-      if (dataUrl) {
-        const centerX = bestPhotoCandidate.x + bestPhotoCandidate.w / 2
-        const position = centerX < pageWidth * 0.45 ? 'left' : 'right'
-        const displayWidth = Math.round(
-          Math.min(140, Math.max(68, (bestPhotoCandidate.w / pageWidth) * 794))
+    } else if (fn === OPS.rectangle && args.length >= 4) {
+      const rx = Number(args[0])
+      const ry = Number(args[1])
+      const rw = Number(args[2])
+      const rh = Number(args[3])
+      if (Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rw) && Number.isFinite(rh)) {
+        maybeAddBulletBox(
+          Math.min(rx, rx + rw),
+          Math.min(ry, ry + rh),
+          Math.max(rx, rx + rw),
+          Math.max(ry, ry + rh)
         )
-        photo = {
-          dataUrl,
-          width: displayWidth,
-          shape: 'rounded',
-          position,
-        }
       }
-    } catch {
-      photo = undefined
     }
   }
 
-  return { coloredRuns, bulletDots, photo }
+  return { fauxBoldSpans, bulletDots }
 }
 
-function resolvePageObject(
-  objs: pdfjsLib.PDFPageProxy['objs'],
-  name: string,
-  timeoutMs: number
-): Promise<
-  | {
-      width?: number
-      height?: number
-      data?: Uint8ClampedArray | Uint8Array
-      bitmap?: ImageBitmap
-      kind?: number
-    }
-  | undefined
-> {
-  return new Promise((resolve) => {
-    try {
-      if (objs.has(name)) {
-        resolve(objs.get(name))
-        return
+// =========================================================
+// Faux Bold Detection Helpers
+// =========================================================
+function mergeDoubleStrikeBold(pieces: RawTextPiece[]): RawTextPiece[] {
+  const result: RawTextPiece[] = []
+  for (const curr of pieces) {
+    const currTrim = curr.str.trim()
+    let matchedDup = false
+    for (let i = result.length - 1; i >= Math.max(0, result.length - 8); i--) {
+      const prev = result[i]
+      if (
+        prev.str.trim() === currTrim &&
+        Math.abs(prev.x - curr.x) <= 1.6 &&
+        Math.abs(prev.y - curr.y) <= 1.6
+      ) {
+        prev.isBold = true
+        matchedDup = true
+        break
       }
-      let settled = false
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true
-          resolve(undefined)
-        }
-      }, timeoutMs)
-      objs.get(name, (data: unknown) => {
-        if (!settled) {
-          settled = true
-          clearTimeout(timer)
-          resolve(data as undefined)
-        }
-      })
-    } catch {
-      resolve(undefined)
     }
-  })
+    if (!matchedDup) {
+      result.push(curr)
+    }
+  }
+  return result
 }
 
-function imageObjectToDataUrl(
-  imgObj:
-    | {
-        width?: number
-        height?: number
-        data?: Uint8ClampedArray | Uint8Array
-        bitmap?: ImageBitmap
-        kind?: number
-      }
-    | undefined
-): string | null {
-  if (!imgObj || typeof document === 'undefined') return null
-  const width = imgObj.width || imgObj.bitmap?.width || 0
-  const height = imgObj.height || imgObj.bitmap?.height || 0
-  if (width < 40 || height < 40) return null
-
-  const maxSide = 480
-  const scale = Math.min(1, maxSide / Math.max(width, height))
-  const outW = Math.round(width * scale)
-  const outH = Math.round(height * scale)
-
-  const srcCanvas = document.createElement('canvas')
-  srcCanvas.width = width
-  srcCanvas.height = height
-  const srcCtx = srcCanvas.getContext('2d')
-  if (!srcCtx) return null
-
-  if (imgObj.bitmap) {
-    srcCtx.drawImage(imgObj.bitmap, 0, 0)
-  } else if (imgObj.data) {
-    const imageData = srcCtx.createImageData(width, height)
-    const src = imgObj.data
-    const dst = imageData.data
-    const pixelCount = width * height
-    if (src.length === pixelCount * 4) {
-      dst.set(src)
-    } else if (src.length === pixelCount * 3) {
-      for (let s = 0, d = 0; s < src.length; s += 3, d += 4) {
-        dst[d] = src[s]
-        dst[d + 1] = src[s + 1]
-        dst[d + 2] = src[s + 2]
-        dst[d + 3] = 255
-      }
-    } else if (src.length === pixelCount) {
-      for (let s = 0, d = 0; s < src.length; s++, d += 4) {
-        dst[d] = src[s]
-        dst[d + 1] = src[s]
-        dst[d + 2] = src[s]
-        dst[d + 3] = 255
-      }
-    } else {
-      return null
-    }
-    srcCtx.putImageData(imageData, 0, 0)
-  } else {
-    return null
+function applyFontContrastBold(pieces: RawTextPiece[]): void {
+  // Count serif vs non-serif characters on the page
+  let serifChars = 0
+  let sansChars = 0
+  for (const p of pieces) {
+    if (p.isSymbolFont) continue
+    const len = p.str.trim().length
+    if (p.isSerif) serifChars += len
+    else sansChars += len
   }
 
-  if (scale < 1) {
-    const outCanvas = document.createElement('canvas')
-    outCanvas.width = outW
-    outCanvas.height = outH
-    const outCtx = outCanvas.getContext('2d')
-    if (!outCtx) return srcCanvas.toDataURL('image/jpeg', 0.88)
-    outCtx.drawImage(srcCanvas, 0, 0, outW, outH)
-    return outCanvas.toDataURL('image/jpeg', 0.88)
-  }
-
-  return srcCanvas.toDataURL('image/jpeg', 0.88)
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  const norm = (v: number) => {
-    const scaled = v <= 1 && (r <= 1 && g <= 1 && b <= 1) ? Math.round(v * 255) : Math.round(v)
-    return Math.min(255, Math.max(0, scaled)).toString(16).padStart(2, '0')
-  }
-  return `#${norm(r)}${norm(g)}${norm(b)}`
-}
-
-function isChromaticAccent(hex: string): boolean {
-  if (!/^#[0-9a-f]{6}$/i.test(hex)) return false
-  const r = parseInt(hex.slice(1, 3), 16)
-  const g = parseInt(hex.slice(3, 5), 16)
-  const b = parseInt(hex.slice(5, 7), 16)
-  const max = Math.max(r, g, b)
-  const min = Math.min(r, g, b)
-  const saturation = max - min
-  const luminance = 0.299 * r + 0.587 * g + 0.114 * b
-  // Must have clear color saturation and good contrast on white paper
-  return saturation >= 38 && luminance >= 25 && luminance <= 190
-}
-
-function detectDominantAccentColor(lines: VisualLine[], bodyFontSize: number): string | undefined {
-  const weights = new Map<string, number>()
-  for (const line of lines) {
-    const isHeadingCandidate = line.avgFontSize >= bodyFontSize * 1.12 || line.boldRatio >= 0.7
-    for (const p of line.pieces) {
-      if (p.colorHex && isChromaticAccent(p.colorHex)) {
-        const w = (isHeadingCandidate ? 4 : 1) * Math.max(1, p.str.trim().length)
-        weights.set(p.colorHex, (weights.get(p.colorHex) || 0) + w)
+  // If the resume body is overwhelmingly serif (e.g. SimSun 宋体) and <30% is non-serif (e.g. SimHei 黑体),
+  // those contrasting sans-serif runs are visually bold headings/labels in Chinese resumes.
+  const total = serifChars + sansChars
+  if (total > 60 && serifChars / total >= 0.72 && sansChars / total >= 0.02 && sansChars / total <= 0.28) {
+    for (const p of pieces) {
+      if (!p.isSerif && !p.isSymbolFont && /[\u4e00-\u9fa5]/.test(p.str)) {
+        p.isBold = true
       }
     }
   }
-  let bestHex: string | undefined
-  let bestWeight = 0
-  for (const [hex, w] of weights.entries()) {
-    if (w > bestWeight) {
-      bestWeight = w
-      bestHex = hex
-    }
-  }
-  return bestWeight >= 6 ? bestHex : undefined
 }
 
 // =========================================================
@@ -701,7 +519,6 @@ function detectDominantAccentColor(lines: VisualLine[], bodyFontSize: number): s
 function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): RawTextPiece[][] {
   if (pieces.length < 20) return [pieces]
 
-  // Search for a clean vertical gutter between 26% and 44% of page width
   const minGutterX = pageWidth * 0.26
   const maxGutterX = pageWidth * 0.44
   let bestGutterX = -1
@@ -728,7 +545,6 @@ function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): Ra
     }
   }
 
-  // Only treat as true 2-column sidebar layout if very few pieces cross the gutter
   if (bestGutterX > 0 && minCrossings <= Math.max(2, Math.floor(pieces.length * 0.04))) {
     const leftPieces: RawTextPiece[] = []
     const rightPieces: RawTextPiece[] = []
@@ -746,7 +562,6 @@ function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): Ra
       }
     }
 
-    // Verify left and right columns actually overlap vertically (true side-by-side columns)
     const leftMinY = Math.min(...leftPieces.map((p) => p.y))
     const leftMaxY = Math.max(...leftPieces.map((p) => p.y))
     const rightMinY = Math.min(...rightPieces.map((p) => p.y))
@@ -754,10 +569,8 @@ function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): Ra
     const overlap = Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY)
 
     if (overlap > 180) {
-      // Put header first (if any), then main right column (usually name/experience) or left sidebar
       const groups: RawTextPiece[][] = []
       if (topFullWidthPieces.length > 0) groups.push(topFullWidthPieces)
-      // Whichever column has the largest font (the candidate's name) goes first!
       const leftMaxFont = Math.max(...leftPieces.map((p) => p.fontSize))
       const rightMaxFont = Math.max(...rightPieces.map((p) => p.fontSize))
       if (rightMaxFont > leftMaxFont * 1.1) {
@@ -776,7 +589,7 @@ function buildVisualLines(
   pieces: RawTextPiece[],
   pageNum: number,
   pageWidth: number,
-  bulletDots: Array<{ x: number; y: number }> = []
+  bulletDots: BulletDot[]
 ): VisualLine[] {
   const sorted = [...pieces].sort((a, b) => {
     const dy = b.y - a.y
@@ -812,6 +625,7 @@ function buildVisualLines(
         avgFontSize: piece.fontSize,
         maxFontSize: piece.fontSize,
         boldRatio: 0,
+        hasVectorBullet: false,
       })
     }
   }
@@ -827,25 +641,20 @@ function buildVisualLines(
       totalChars += len
       weightedFont += p.fontSize * len
       if (p.isBold) boldChars += len
-      if (!line.accentColor && p.colorHex && isChromaticAccent(p.colorHex)) {
-        line.accentColor = p.colorHex
-      }
     }
     const denom = totalChars || 1
     line.avgFontSize = weightedFont / denom
     line.boldRatio = boldChars / denom
 
-    // Check if a small vector bullet dot sits immediately to the left of this line
+    // Check if a small vector bullet dot sits to the left of this line
     if (bulletDots.length > 0) {
-      const hasDot = bulletDots.some(
+      const lineMidY = line.y + line.avgFontSize * 0.35
+      line.hasVectorBullet = bulletDots.some(
         (dot) =>
-          dot.x < line.xMin &&
-          line.xMin - dot.x <= 28 &&
-          Math.abs(dot.y - (line.y + line.avgFontSize * 0.35)) <= Math.max(5, line.avgFontSize * 0.55)
+          dot.x < line.xMin + 2 &&
+          line.xMin - dot.x <= 32 &&
+          Math.abs(dot.y - lineMidY) <= Math.max(5.5, line.avgFontSize * 0.65)
       )
-      if (hasDot) {
-        line.hasVectorBullet = true
-      }
     }
   }
 
@@ -885,7 +694,7 @@ function estimateNormalLineGap(lines: VisualLine[], bodyFontSize: number): numbe
 }
 
 // =========================================================
-// Markdown Reconstruction with Rich Inline Formatting
+// Markdown Reconstruction (Bold + Bullets + Clean Layout)
 // =========================================================
 function reconstructMarkdown(
   allLines: VisualLine[],
@@ -895,6 +704,7 @@ function reconstructMarkdown(
   const output: string[] = []
   let hasH1 = false
   let inContactZone = false
+  let inBodySection = false
   const contactParts: string[] = []
   let lastBlockKind: 'heading' | 'list' | 'paragraph' | 'row' | 'none' = 'none'
 
@@ -907,7 +717,6 @@ function reconstructMarkdown(
     inContactZone = false
   }
 
-  // Estimate true left page margin (5th percentile, since headings sit at true margin while bullets are indented)
   const xMins = allLines.map((l) => Math.round(l.xMin))
   xMins.sort((a, b) => a - b)
   const baseLeftX = xMins[Math.floor(xMins.length * 0.08)] || 40
@@ -946,18 +755,12 @@ function reconstructMarkdown(
     const isLargeHeading =
       line.avgFontSize >= bodyFontSize * 1.16 &&
       cleaned.length <= 24 &&
-      !BULLET_CHARS.test(cleaned) &&
+      !BULLET_PREFIX_RE.test(cleaned) &&
       !DATE_RANGE_RE.test(cleaned)
-    const isColoredBoldHeading =
-      Boolean(line.accentColor) &&
-      line.boldRatio >= 0.7 &&
-      cleaned.length <= 16 &&
-      !DATE_RANGE_RE.test(cleaned) &&
-      !CONTACT_HINT_RE.test(cleaned) &&
-      !BULLET_CHARS.test(cleaned)
 
-    if (isKnownSection || isLargeHeading || isColoredBoldHeading) {
+    if (isKnownSection || isLargeHeading) {
       flushContactIfNeeded()
+      inBodySection = true
       if (output.length > 0 && output[output.length - 1] !== '') {
         output.push('')
       }
@@ -967,7 +770,7 @@ function reconstructMarkdown(
       continue
     }
 
-    // 3. Contact lines right below H1 (before first H2)
+    // 3. Contact lines directly below H1
     if (inContactZone && i <= 5 && line.page === 1) {
       const looksLikeContact =
         CONTACT_HINT_RE.test(cleaned) ||
@@ -985,7 +788,7 @@ function reconstructMarkdown(
     }
 
     // 4. Three-column aligned row (`Left | Middle | Right`)
-    if (plainColumns.length === 3 && !BULLET_CHARS.test(plainColumns[0]) && cleaned.length <= 110) {
+    if (plainColumns.length === 3 && !BULLET_PREFIX_RE.test(plainColumns[0]) && cleaned.length <= 110) {
       flushContactIfNeeded()
       if (output.length > 0 && output[output.length - 1] !== '') {
         output.push('')
@@ -1003,7 +806,7 @@ function reconstructMarkdown(
     // 5. Two-column experience / education / project header (`Left | Date`)
     if (
       plainColumns.length === 2 &&
-      !BULLET_CHARS.test(plainColumns[0]) &&
+      !BULLET_PREFIX_RE.test(plainColumns[0]) &&
       cleaned.length <= 100 &&
       (DATE_RANGE_RE.test(plainColumns[1]) || line.boldRatio >= 0.55)
     ) {
@@ -1019,53 +822,39 @@ function reconstructMarkdown(
       continue
     }
 
-    // 6. Standalone bold subheading line (e.g. Company / Project name without right-aligned date)
-    if (
-      line.boldRatio >= 0.8 &&
-      cleaned.length <= 55 &&
-      !BULLET_CHARS.test(cleaned) &&
-      !NUMBERED_PREFIX_RE.test(cleaned) &&
-      !cleaned.includes('：') &&
-      !cleaned.includes(':') &&
-      !SENTENCE_END_RE.test(cleaned) &&
-      yGap > normalLineGap * 1.15
-    ) {
-      flushContactIfNeeded()
-      if (output.length > 0 && output[output.length - 1] !== '') {
-        output.push('')
-      }
-      output.push(`### ${cleaned}`)
-      output.push('')
-      lastBlockKind = 'heading'
-      continue
-    }
+    // 6. Explicit bullet item: vector bullet dot, Unicode/PUA bullet char, or Symbol/Wingdings leading glyph
+    const firstPiece = line.pieces[0]
+    const firstPieceStr = firstPiece?.str.trim() || ''
+    const isSymbolBulletPiece =
+      Boolean(firstPiece?.isSymbolFont) && firstPieceStr.length <= 2 && line.pieces.length > 1
+    const startsWithExplicitBullet =
+      line.hasVectorBullet ||
+      isSymbolBulletPiece ||
+      BULLET_PREFIX_RE.test(cleaned) ||
+      PURE_BULLET_TOKEN_RE.test(firstPieceStr)
 
-    // 7. Bullet list item (handles inline bullet char, separate bullet glyph piece, AND vector bullet dots!)
-    const firstPieceStr = line.pieces[0]?.str.trim() || ''
-    const startsWithBullet =
-      Boolean(line.hasVectorBullet) ||
-      BULLET_CHARS.test(cleaned) ||
-      PURE_BULLET_TOKEN.test(firstPieceStr)
-    if (startsWithBullet) {
+    if (startsWithExplicitBullet) {
       flushContactIfNeeded()
       const bulletRich = formatLine(line, true).richText.trim()
-      const stripped = bulletRich.replace(BULLET_CHARS, '').trim()
+      const stripped = bulletRich.replace(BULLET_PREFIX_RE, '').trim()
       if (stripped) {
         if (lastBlockKind !== 'list' && output.length > 0 && output[output.length - 1] !== '') {
           output.push('')
         }
-        output.push(`- ${stripped}`)
+        output.push(`- ${ensureLeadInBoldIfFormatted(stripped, line)}`)
         lastBlockKind = 'list'
       }
       continue
     }
 
-    // 8. Numbered list item (`1.` / `1、` / `(1)`)
+    // 7. Numbered list item (`1.` / `1、` / `(1)`)
     const numMatch = cleaned.match(NUMBERED_PREFIX_RE)
     if (numMatch) {
       flushContactIfNeeded()
       const num = numMatch[1] || numMatch[2]
-      const richStripped = richText.replace(/^(?:\*\*?)?(?:\d+[、.)）]|[(（]\d+[)）])\s*(?:\*\*?)?/, '').trim()
+      const richStripped = richText
+        .replace(/^(?:\*\*?)?(?:\d+[、.)）]|[(（]\d+[)）])\s*(?:\*\*?)?/, '')
+        .trim()
       if (lastBlockKind !== 'list' && output.length > 0 && output[output.length - 1] !== '') {
         output.push('')
       }
@@ -1074,41 +863,116 @@ function reconstructMarkdown(
       continue
     }
 
-    // 9. Smart line continuation merging (for wrapped bullet items & wrapped paragraphs!)
+    // 8. Implicit Chinese resume bullet point: `短标题：具体工作/成果描述` inside body sections
+    // (Catches PDFs where bullet dots were omitted or drawn as unsupported graphics)
+    const labelMatch = cleaned.match(LABEL_COLON_RE)
+    const labelPrefix = labelMatch?.[1]?.trim() || ''
+    const isResumeBulletLeadIn =
+      inBodySection &&
+      Boolean(labelMatch) &&
+      !META_LABEL_RE.test(labelPrefix) &&
+      (labelMatch?.[2]?.trim().length || 0) >= 6
+
+    if (isResumeBulletLeadIn) {
+      flushContactIfNeeded()
+      if (lastBlockKind !== 'list' && output.length > 0 && output[output.length - 1] !== '') {
+        output.push('')
+      }
+      output.push(`- ${ensureLeadInBoldIfFormatted(richText, line)}`)
+      lastBlockKind = 'list'
+      continue
+    }
+
+    // 9. Standalone bold company/organization sub-header line (never merge into previous bullet!)
+    const isBoldOrgLine =
+      line.boldRatio >= 0.65 &&
+      cleaned.length <= 55 &&
+      !SENTENCE_END_RE.test(cleaned) &&
+      !cleaned.includes('：') &&
+      !cleaned.includes(':')
+
+    if (isBoldOrgLine) {
+      flushContactIfNeeded()
+      if (output.length > 0 && output[output.length - 1] !== '') {
+        output.push('')
+      }
+      output.push(richText)
+      output.push('')
+      lastBlockKind = 'heading'
+      continue
+    }
+
+    // 10. Check if next line is a `###` role/date header -> current short line is likely Company/Org name!
+    const nextLine = i + 1 < allLines.length ? allLines[i + 1] : null
+    const nextHasDateRow = nextLine
+      ? (() => {
+          const nf = formatLine(nextLine, false)
+          return nf.plainColumns.length >= 2 && DATE_RANGE_RE.test(nf.plainColumns[nf.plainColumns.length - 1])
+        })()
+      : false
+
+    if (
+      nextHasDateRow &&
+      cleaned.length <= 45 &&
+      !SENTENCE_END_RE.test(cleaned) &&
+      !cleaned.includes('：')
+    ) {
+      flushContactIfNeeded()
+      if (output.length > 0 && output[output.length - 1] !== '') {
+        output.push('')
+      }
+      output.push(line.boldRatio >= 0.4 ? richText : `**${stripBoldWrappers(cleaned)}**`)
+      output.push('')
+      lastBlockKind = 'heading'
+      continue
+    }
+
+    // 11. Safe line continuation merging (ONLY merge genuine wrapped lines!)
     flushContactIfNeeded()
-    const isTightVerticalGap = yGap > 0 && yGap <= normalLineGap * 1.42
+    const isTightVerticalGap = yGap > 0 && yGap <= normalLineGap * 1.4
     const prevOut = output[output.length - 1] ?? ''
     const prevPlainEnd = prevLine ? formatLine(prevLine, false).plainText.trim() : ''
+    const prevEndedSentence = SENTENCE_END_RE.test(prevPlainEnd)
 
-    if (lastBlockKind === 'list' && isTightVerticalGap && prevOut) {
-      // If current line starts at similar or indented x relative to list text (not a new heading/key-value)
-      const looksLikeNewKeyValue = /^\*\*[^*]+[：:]\*\*/.test(richText)
-      if (!looksLikeNewKeyValue) {
-        output[output.length - 1] = `${prevOut}${needsSpaceBetween(prevOut, richText) ? ' ' : ''}${richText}`
-        continue
-      }
+    if (lastBlockKind === 'list' && isTightVerticalGap && prevOut && !prevEndedSentence) {
+      output[output.length - 1] = `${prevOut}${needsSpaceBetween(prevOut, richText) ? ' ' : ''}${richText}`
+      continue
     }
 
-    if (lastBlockKind === 'paragraph' && isTightVerticalGap && prevOut) {
-      const prevReachedRightEdge = prevLine
-        ? prevLine.xMax >= prevLine.pageWidth * 0.72
-        : false
-      const prevDidNotEndSentence = !SENTENCE_END_RE.test(prevPlainEnd)
-      const sameIndent = prevLine ? Math.abs(line.xMin - prevLine.xMin) <= 18 : true
-      const looksLikeNewKeyValue = /^\*\*[^*]+[：:]\*\*/.test(richText)
-      if ((prevReachedRightEdge || prevDidNotEndSentence) && sameIndent && !looksLikeNewKeyValue) {
-        output[output.length - 1] = `${prevOut}${needsSpaceBetween(prevOut, richText) ? ' ' : ''}${richText}`
-        continue
-      }
+    // If a bullet wrapped right after a full-width line ending with `。` and next line has no bullet/label & same indent, merge it
+    if (
+      lastBlockKind === 'list' &&
+      isTightVerticalGap &&
+      prevOut &&
+      prevLine &&
+      Math.abs(line.xMin - prevLine.xMin) <= 6 &&
+      prevLine.xMax >= prevLine.pageWidth * 0.8
+    ) {
+      output[output.length - 1] = `${prevOut}${needsSpaceBetween(prevOut, richText) ? ' ' : ''}${richText}`
+      continue
     }
 
-    // Detect label-value skill lines (e.g. **前端框架**：React / Vue) -> render cleanly as list if indented or compact
-    const isIndentedUnderSection =
-      line.xMin > baseLeftX + 10 &&
+    if (
+      lastBlockKind === 'paragraph' &&
+      isTightVerticalGap &&
+      prevOut &&
+      !prevEndedSentence &&
+      prevLine &&
+      Math.abs(line.xMin - prevLine.xMin) <= 18
+    ) {
+      output[output.length - 1] = `${prevOut}${needsSpaceBetween(prevOut, richText) ? ' ' : ''}${richText}`
+      continue
+    }
+
+    // Indented standalone line directly under a list/row (when bullet dot was completely absent)
+    const isIndentedBulletFallback =
+      inBodySection &&
+      line.xMin >= baseLeftX + 10 &&
+      line.xMin <= baseLeftX + 36 &&
       (lastBlockKind === 'list' || lastBlockKind === 'row') &&
-      cleaned.length > 8
+      cleaned.length >= 10
 
-    if (isIndentedUnderSection && /^\*\*[^*]+[：:]\*\*/.test(richText)) {
+    if (isIndentedBulletFallback) {
       if (lastBlockKind !== 'list' && output.length > 0 && output[output.length - 1] !== '') {
         output.push('')
       }
@@ -1128,6 +992,23 @@ function reconstructMarkdown(
   return output.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
 }
 
+/**
+ * If a bullet starts with `短标题：正文` and the PDF bold detection didn't catch the lead-in bold
+ * (e.g. non-standard embedded CJK subset font), preserve existing bold if present or bold the short lead-in cleanly.
+ */
+function ensureLeadInBoldIfFormatted(richText: string, line: VisualLine): string {
+  // Already has bold markup inside this line -> trust the exact PDF bold spans!
+  if (richText.includes('**')) return richText
+  // If the whole line wasn't detected as bold anywhere, bold a clean Chinese/English resume bullet lead-in (`标题：`)
+  if (line.boldRatio === 0) {
+    const m = richText.match(/^([\u4e00-\u9fa5A-Za-z0-9/（）()&·\s]{2,18})([：:])(?!\/\/)\s*(.+)$/)
+    if (m && !META_LABEL_RE.test(m[1].trim())) {
+      return `**${m[1].trim()}**${m[2]}${m[3]}`
+    }
+  }
+  return richText
+}
+
 // =========================================================
 // Line Formatting Helpers (Bold / Italic / Links / Columns)
 // =========================================================
@@ -1141,8 +1022,11 @@ function formatLine(
   richColumns: string[]
 } {
   let pieces = line.pieces
-  if (skipLeadingBulletPiece && pieces.length > 1 && PURE_BULLET_TOKEN.test(pieces[0].str.trim())) {
-    pieces = pieces.slice(1)
+  if (skipLeadingBulletPiece && pieces.length > 1) {
+    const firstStr = pieces[0].str.trim()
+    if (PURE_BULLET_TOKEN_RE.test(firstStr) || (pieces[0].isSymbolFont && firstStr.length <= 2)) {
+      pieces = pieces.slice(1)
+    }
   }
   if (pieces.length === 0) {
     return { plainText: '', richText: '', plainColumns: [], richColumns: [] }
@@ -1189,7 +1073,6 @@ function joinPiecesPlain(pieces: RawTextPiece[]): string {
 }
 
 function joinPiecesRich(pieces: RawTextPiece[]): string {
-  // Group contiguous pieces with identical inline style (bold/italic/link) so we don't emit **a****b**
   interface StyledRun {
     text: string
     isBold: boolean

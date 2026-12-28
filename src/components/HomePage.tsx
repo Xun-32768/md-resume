@@ -153,17 +153,16 @@ export const HomePage: React.FC<HomePageProps> = ({
       const { parsePdfResume } = await import('../utils/pdfImport')
       const parsed = await parsePdfResume(file)
       const baseName = file.name.replace(/\.pdf$/i, '').trim()
-      const restored: string[] = ['结构排版']
-      if (parsed.summary.hasBold) restored.push('加粗')
-      if (parsed.summary.hasLinks) restored.push('链接')
-      if (parsed.summary.hasAccentColor) restored.push('主题色')
-      if (parsed.summary.hasPhoto) restored.push('个人照片')
+      const parts: string[] = []
+      if (parsed.summary.bulletCount > 0) parts.push(`${parsed.summary.bulletCount} 处分点`)
+      if (parsed.summary.boldCount > 0) parts.push(`${parsed.summary.boldCount} 处加粗`)
       onImportAsNew({
         title: baseName || 'PDF 导入简历',
         markdown: parsed.markdown,
-        style: parsed.style,
-        photo: parsed.photo,
-        toastMessage: `已导入 PDF（自动还原：${restored.join(' / ')}）`,
+        toastMessage:
+          parts.length > 0
+            ? `已导入 PDF（识别 ${parts.join('、')}）`
+            : '已成功导入 PDF 简历',
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'PDF 解析失败，请确认文件未加密且包含可选中文本。'
