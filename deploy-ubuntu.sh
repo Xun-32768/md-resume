@@ -73,16 +73,39 @@ install_deps_and_node() {
   fi
 }
 
-# 3. 拉取或更新项目代码
+# 3. 准备项目代码（支持本地上传目录直部署，也支持私有仓库 Token / SSH 拉取）
 sync_source_code() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  # 若当前目录已有完整源码且不含 .git（例如通过 tar/scp 上传），直接使用本地源码
+  if [[ -f "${APP_DIR}/package.json" && -f "${APP_DIR}/server/index.mjs" && ! -d "${APP_DIR}/.git" ]]; then
+    ok "检测到本地上传的完整源码：${APP_DIR}（跳过 Git 拉取）"
+    return
+  fi
+
+  # 若从其他本地源码目录直接运行脚本（不含 .git），复制到 APP_DIR
+  if [[ "${script_dir}" != "${APP_DIR}" && -f "${script_dir}/package.json" && -f "${script_dir}/server/index.mjs" && ! -d "${APP_DIR}/.git" ]]; then
+    log "正在同步本地源码到 ${APP_DIR}..."
+    mkdir -p "${APP_DIR}"
+    cp -a "${script_dir}/." "${APP_DIR}/"
+    ok "源码已就绪：${APP_DIR}"
+    return
+  fi
+
+  local clone_url="${REPO_URL}"
+  if [[ -n "${GITHUB_TOKEN:-}" && "${clone_url}" == https://github.com/* ]]; then
+    clone_url="https://${GITHUB_TOKEN}@${clone_url#https://}"
+  fi
+
   if [[ -d "${APP_DIR}/.git" ]]; then
-    log "检测到已有目录 ${APP_DIR}，正在拉取最新代码..."
+    log "检测到已有 Git 仓库 ${APP_DIR}，正在拉取最新代码..."
     git -C "${APP_DIR}" fetch origin
     git -C "${APP_DIR}" reset --hard origin/master
   else
     log "正在克隆仓库到 ${APP_DIR}..."
     mkdir -p "$(dirname "${APP_DIR}")"
-    git clone --depth=1 "${REPO_URL}" "${APP_DIR}"
+    git clone --depth=1 "${clone_url}" "${APP_DIR}"
   fi
   ok "源码已就绪：${APP_DIR}"
 }
