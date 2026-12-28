@@ -58,6 +58,16 @@ export async function loginAccount(payload: {
   })
 }
 
+export async function changePasswordApi(payload: {
+  currentPassword: string
+  newPassword: string
+}): Promise<void> {
+  await request('/api/auth/password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function logoutAccount(): Promise<void> {
   await request('/api/auth/logout', { method: 'POST' })
 }
@@ -89,11 +99,13 @@ export async function updateResumeApi(
     markdown?: string
     style?: ResumeStyle
     photo?: ResumePhoto | null
-  }
+  },
+  options?: { keepalive?: boolean }
 ): Promise<SavedResume> {
   const data = await request<{ resume: SavedResume }>(`/api/resumes/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
+    keepalive: options?.keepalive,
   })
   return data.resume
 }

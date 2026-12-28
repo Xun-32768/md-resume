@@ -1,10 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   Copy,
   FilePlus2,
   FileText,
   FileUp,
+  HardDriveDownload,
+  KeyRound,
   Loader2,
   LogOut,
   Pencil,
@@ -14,12 +16,23 @@ import {
   Trash2,
   Upload,
   User,
+  X,
 } from 'lucide-react'
 import { SAMPLE_TEMPLATES } from '../data/templates'
-import { getFontStack, type ResumeTemplateId, type SavedResume } from '../types/resume'
+import {
+  getFontStack,
+  type ResumePhoto,
+  type ResumeStyle,
+  type ResumeTemplateId,
+  type SavedResume,
+} from '../types/resume'
+import { changePasswordApi } from '../utils/api'
 import { markdownToHtml } from '../utils/markdown'
-import { parsePdfToMarkdown } from '../utils/pdfImport'
-import { formatRelativeTime } from '../utils/storage'
+import {
+  clearLegacyLocalResumes,
+  formatRelativeTime,
+  readLegacyLocalResumes,
+} from '../utils/storage'
 
 interface HomePageProps {
   username: string
@@ -30,7 +43,14 @@ interface HomePageProps {
   onDuplicateResume: (id: string) => void
   onRenameResume: (id: string, title: string) => void
   onDeleteResume: (id: string) => void
-  onImportMarkdownAsNew: (title: string, content: string) => void
+  onImportAsNew: (payload: {
+    title: string
+    markdown: string
+    style?: Partial<ResumeStyle>
+    photo?: ResumePhoto
+    toastMessage?: string
+  }) => void
+  onMigrateLocalResumes: (resumes: SavedResume[]) => Promise<void>
   onNotify: (message: string) => void
 }
 
@@ -68,7 +88,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   onDuplicateResume,
   onRenameResume,
   onDeleteResume,
-  onImportMarkdownAsNew,
+  onImportAsNew,
+  onMigrateLocalResumes,
   onNotify,
 }) => {
   const [query, setQuery] = useState('')
@@ -76,6 +97,9 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   const [importingPdf, setImportingPdf] = useState(false)
+  const [legacyResumes, setLegacyResumes] = useState<SavedResume[]>(readLegacyLocalResumes)
+  const [migrating, setMigrating] = useState(false)
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false)
   const mdInputRef = useRef<HTMLInputElement>(null)
   const pdfInputRef = useRef<HTMLInputElement>(null)
 
@@ -110,7 +134,10 @@ export const HomePage: React.FC<HomePageProps> = ({
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         const baseName = file.name.replace(/\.(md|markdown|txt)$/i, '').trim()
-        onImportMarkdownAsNew(baseName || '导入的简历', reader.result)
+        onImportAsNew({
+          title: baseName || '导入的简历',
+          markdown: reader.result,
+        })
       }
     }
     reader.readAsText(file, 'utf-8')
@@ -123,15 +150,44 @@ export const HomePage: React.FC<HomePageProps> = ({
     if (!file) return
     setImportingPdf(true)
     try {
-      const md = await parsePdfToMarkdown(file)
+      const { parsePdfResume } = await import('../utils/pdfImport')
+      const parsed = await parsePdfResume(file)
       const baseName = file.name.replace(/\.pdf$/i, '').trim()
-      onImportMarkdownAsNew(baseName || 'PDF 导入简历', md)
+      const restored: string[] = ['结构排版']
+      if (parsed.summary.hasBold) restored.push('加粗')
+      if (parsed.summary.hasLinks) restored.push('链接')
+      if (parsed.summary.hasAccentColor) restored.push('主题色')
+      if (parsed.summary.hasPhoto) restored.push('个人照片')
+      onImportAsNew({
+        title: baseName || 'PDF 导入简历',
+        markdown: parsed.markdown,
+        style: parsed.style,
+        photo: parsed.photo,
+        toastMessage: `已导入 PDF（自动还原：${restored.join(' / ')}）`,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'PDF 解析失败，请确认文件未加密且包含可选中文本。'
       onNotify(msg)
     } finally {
       setImportingPdf(false)
     }
+  }
+
+  const handleMigrate = async () => {
+    if (legacyResumes.length === 0) return
+    setMigrating(true)
+    try {
+      await onMigrateLocalResumes(legacyResumes)
+      clearLegacyLocalResumes()
+      setLegacyResumes([])
+    } finally {
+      setMigrating(false)
+    }
+  }
+
+  const handleDismissLegacy = () => {
+    clearLegacyLocalResumes()
+    setLegacyResumes([])
   }
 
   return (
@@ -263,15 +319,18 @@ export const HomePage: React.FC<HomePageProps> = ({
               )}
             </div>
 
-            {/* Current user & Logout */}
+            {/* Current user, Password & Logout */}
             <div className="ml-1 flex items-center gap-1.5 border-l border-slate-200 pl-2.5">
-              <span
-                className="hidden items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700 md:inline-flex"
-                title={`当前登录账号：${username}`}
+              <button
+                type="button"
+                onClick={() => setPasswordModalOpen(true)}
+                className="hidden h-9 items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-200/80 md:inline-flex"
+                title={`当前账号：${username}（点击修改密码）`}
               >
                 <User className="h-3.5 w-3.5 text-slate-500" />
                 <span className="max-w-[96px] truncate">{username}</span>
-              </span>
+                <KeyRound className="h-3 w-3 text-slate-400" />
+              </button>
               <button
                 type="button"
                 onClick={onLogout}
@@ -287,12 +346,42 @@ export const HomePage: React.FC<HomePageProps> = ({
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-5 py-8 sm:px-8">
+        {/* Legacy localStorage migration banner */}
+        {legacyResumes.length > 0 && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-blue-900">
+            <div className="flex items-center gap-2.5">
+              <HardDriveDownload className="h-4 w-4 shrink-0 text-blue-600" />
+              <span>
+                检测到当前浏览器本地保存有 <strong>{legacyResumes.length}</strong> 份历史简历，是否一键迁移到账号「{username}」中？
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={migrating}
+                onClick={handleMigrate}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white transition hover:bg-blue-700 disabled:opacity-60"
+              >
+                {migrating && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>一键迁移到云端</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissLegacy}
+                className="rounded-lg px-2.5 py-1.5 font-medium text-blue-700 transition hover:bg-blue-100"
+              >
+                暂不迁移
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Section title */}
         <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
           <div>
             <h2 className="text-xl font-bold tracking-tight text-slate-900">我的简历</h2>
             <p className="mt-1 text-xs text-slate-500">
-              共保存 <span className="font-semibold text-slate-700">{resumes.length}</span> 份简历，每份独立保存排版样式与内容
+              共保存 <span className="font-semibold text-slate-700">{resumes.length}</span> 份简历，每份独立保存排版样式、照片与内容
             </p>
           </div>
 
@@ -365,6 +454,17 @@ export const HomePage: React.FC<HomePageProps> = ({
           </div>
         )}
       </main>
+
+      {passwordModalOpen && (
+        <ChangePasswordModal
+          username={username}
+          onClose={() => setPasswordModalOpen(false)}
+          onSuccess={() => {
+            setPasswordModalOpen(false)
+            onNotify('密码修改成功')
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -394,7 +494,25 @@ const ResumeCard: React.FC<ResumeCardProps> = ({
   onDuplicate,
   onDelete,
 }) => {
+  const thumbRef = useRef<HTMLDivElement>(null)
+  const [thumbScale, setThumbScale] = useState(0.32)
   const html = useMemo(() => markdownToHtml(resume.markdown, true), [resume.markdown])
+
+  // Auto-fit A4 miniature thumbnail cleanly to the exact card frame width
+  useEffect(() => {
+    const el = thumbRef.current
+    if (!el) return
+    const update = () => {
+      const width = el.clientWidth
+      if (width > 0) {
+        setThumbScale(width / 794)
+      }
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
 
   const cssVars = {
     '--resume-font': getFontStack(resume.style.fontFamily),
@@ -417,12 +535,15 @@ const ResumeCard: React.FC<ResumeCardProps> = ({
     >
       {/* Live A4 Miniature Thumbnail */}
       <div className="relative aspect-[210/250] w-full overflow-hidden border-b border-slate-100 bg-slate-100/80 p-3">
-        <div className="relative h-full w-full overflow-hidden rounded-lg bg-white shadow-xs ring-1 ring-slate-900/5">
+        <div
+          ref={thumbRef}
+          className="relative h-full w-full overflow-hidden rounded-lg bg-white shadow-xs ring-1 ring-slate-900/5"
+        >
           <div
             className="pointer-events-none origin-top-left select-none"
             style={{
               width: '794px',
-              transform: 'scale(0.31)',
+              transform: `scale(${thumbScale})`,
             }}
           >
             <article
@@ -522,6 +643,121 @@ const ResumeCard: React.FC<ResumeCardProps> = ({
             <Trash2 className="h-3.5 w-3.5" />
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+const ChangePasswordModal: React.FC<{
+  username: string
+  onClose: () => void
+  onSuccess: () => void
+}> = ({ username, onClose, onSuccess }) => {
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    if (!currentPassword || !newPassword) {
+      setError('请完整填写当前密码和新密码')
+      return
+    }
+    if (newPassword.length < 6) {
+      setError('新密码长度至少 6 位')
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setError('两次输入的新密码不一致')
+      return
+    }
+    setSubmitting(true)
+    try {
+      await changePasswordApi({ currentPassword, newPassword })
+      onSuccess()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '修改密码失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+        <div className="mb-4 flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">修改登录密码</h3>
+            <p className="text-[11px] text-slate-500">当前账号：{username}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">新密码（至少 6 位）</label>
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 rounded-lg border border-slate-200 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>确认修改</span>
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   )

@@ -1,8 +1,11 @@
-import React from 'react'
-import { Code2, Eye } from 'lucide-react'
+import React, { Suspense, lazy } from 'react'
+import { Code2, Eye, Loader2 } from 'lucide-react'
 import type { EditorMode } from '../types/resume'
 import { MarkdownCodeEditor } from './MarkdownCodeEditor'
-import { WysiwygEditor } from './WysiwygEditor'
+
+const WysiwygEditor = lazy(() =>
+  import('./WysiwygEditor').then((m) => ({ default: m.WysiwygEditor }))
+)
 
 interface EditorPaneProps {
   mode: EditorMode
@@ -69,14 +72,23 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       {/* Active editor */}
       <div className="min-h-0 flex-1">
         {mode === 'wysiwyg' ? (
-          <WysiwygEditor
-            value={markdown}
-            onChange={onChange}
-            canGlobalUndo={canGlobalUndo}
-            canGlobalRedo={canGlobalRedo}
-            onGlobalUndo={onGlobalUndo}
-            onGlobalRedo={onGlobalRedo}
-          />
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center bg-white text-xs text-slate-400">
+                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                <span>正在加载可视化编辑器...</span>
+              </div>
+            }
+          >
+            <WysiwygEditor
+              value={markdown}
+              onChange={onChange}
+              canGlobalUndo={canGlobalUndo}
+              canGlobalRedo={canGlobalRedo}
+              onGlobalUndo={onGlobalUndo}
+              onGlobalRedo={onGlobalRedo}
+            />
+          </Suspense>
         ) : (
           <MarkdownCodeEditor
             value={markdown}

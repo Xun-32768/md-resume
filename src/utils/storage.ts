@@ -1,87 +1,29 @@
-import { DEFAULT_RESUME_MARKDOWN } from '../data/templates'
-import { DEFAULT_STYLE, type ResumePhoto, type ResumeStyle, type SavedResume } from '../types/resume'
-import { extractResumeFilename } from './markdown'
+import { DEFAULT_STYLE, type SavedResume } from '../types/resume'
 
-const STORAGE_RESUMES_KEY = 'md-resume:resumes:v1'
-const LEGACY_MD_KEY = 'md-resume:markdown:v1'
-const LEGACY_STYLE_KEY = 'md-resume:style:v1'
+const LEGACY_RESUMES_KEY = 'md-resume:resumes:v1'
 
-export function generateResumeId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
-  }
-  return `resume-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-export function createResumeRecord(params?: {
-  title?: string
-  markdown?: string
-  style?: Partial<ResumeStyle>
-  photo?: ResumePhoto
-}): SavedResume {
-  const now = Date.now()
-  const markdown = params?.markdown ?? DEFAULT_RESUME_MARKDOWN
-  const title = params?.title?.trim() || extractResumeFilename(markdown)
-  return {
-    id: generateResumeId(),
-    title,
-    markdown,
-    style: { ...DEFAULT_STYLE, ...params?.style },
-    photo: params?.photo,
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function loadSavedResumes(): SavedResume[] {
+export function readLegacyLocalResumes(): SavedResume[] {
   try {
-    const raw = localStorage.getItem(STORAGE_RESUMES_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as SavedResume[]
-      if (Array.isArray(parsed)) {
-        return parsed.map((item) => ({
-          ...item,
-          style: { ...DEFAULT_STYLE, ...item.style },
-        }))
-      }
-    }
-
-    // Migrate legacy single-resume storage if present
-    const legacyMd = localStorage.getItem(LEGACY_MD_KEY)
-    const legacyStyleRaw = localStorage.getItem(LEGACY_STYLE_KEY)
-    if (legacyMd) {
-      let legacyStyle: Partial<ResumeStyle> = {}
-      try {
-        if (legacyStyleRaw) legacyStyle = JSON.parse(legacyStyleRaw)
-      } catch {
-        // ignore malformed legacy style
-      }
-      const migrated = createResumeRecord({
-        markdown: legacyMd,
-        style: legacyStyle,
-      })
-      saveResumesToStorage([migrated])
-      return [migrated]
-    }
+    const raw = localStorage.getItem(LEGACY_RESUMES_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as SavedResume[]
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((item) => ({
+      ...item,
+      style: { ...DEFAULT_STYLE, ...item.style },
+    }))
   } catch {
-    // ignore storage errors
+    return []
   }
-
-  // First-time user: seed with one clean sample resume
-  const starter = createResumeRecord({
-    title: '林知夏 · 前端工程师简历',
-    markdown: DEFAULT_RESUME_MARKDOWN,
-    style: DEFAULT_STYLE,
-  })
-  saveResumesToStorage([starter])
-  return [starter]
 }
 
-export function saveResumesToStorage(resumes: SavedResume[]): void {
+export function clearLegacyLocalResumes(): void {
   try {
-    localStorage.setItem(STORAGE_RESUMES_KEY, JSON.stringify(resumes))
+    localStorage.removeItem(LEGACY_RESUMES_KEY)
+    localStorage.removeItem('md-resume:markdown:v1')
+    localStorage.removeItem('md-resume:style:v1')
   } catch {
-    // ignore storage quota errors
+    // ignore
   }
 }
 

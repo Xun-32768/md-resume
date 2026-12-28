@@ -48,7 +48,14 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
   const futureRef = useRef<Snapshot[]>([])
   const lastTypingRef = useRef<number>(0)
   const lastValueRef = useRef<string>(value)
-  const [, setTick] = useState(0)
+  const [localHistory, setLocalHistory] = useState({ canUndo: false, canRedo: false })
+
+  const syncHistoryState = useCallback(() => {
+    setLocalHistory({
+      canUndo: pastRef.current.length > 0,
+      canRedo: futureRef.current.length > 0,
+    })
+  }, [])
 
   // Keep lastValueRef synced when value changes externally (e.g. template load)
   useEffect(() => {
@@ -67,8 +74,8 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
     }
     futureRef.current = []
     lastTypingRef.current = immediate ? 0 : now
-    setTick((t) => t + 1)
-  }, [])
+    syncHistoryState()
+  }, [syncHistoryState])
 
   const applyEdit = useCallback(
     (nextValue: string, nextStart: number, nextEnd: number, immediate = true) => {
@@ -102,7 +109,7 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
       ]
       lastTypingRef.current = 0
       lastValueRef.current = previous.value
-      setTick((t) => t + 1)
+      syncHistoryState()
       onChange(previous.value, true)
       requestAnimationFrame(() => {
         if (!el) return
@@ -112,7 +119,7 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
       return
     }
     onGlobalUndo?.()
-  }, [value, onChange, onGlobalUndo])
+  }, [value, onChange, onGlobalUndo, syncHistoryState])
 
   const handleRedo = useCallback(() => {
     const el = textareaRef.current
@@ -129,7 +136,7 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
       ]
       lastTypingRef.current = 0
       lastValueRef.current = next.value
-      setTick((t) => t + 1)
+      syncHistoryState()
       onChange(next.value, true)
       requestAnimationFrame(() => {
         if (!el) return
@@ -139,7 +146,7 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
       return
     }
     onGlobalRedo?.()
-  }, [value, onChange, onGlobalRedo])
+  }, [value, onChange, onGlobalRedo, syncHistoryState])
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const el = e.target
@@ -214,8 +221,8 @@ export const MarkdownCodeEditor: React.FC<MarkdownCodeEditorProps> = ({
     }
   }
 
-  const canUndo = pastRef.current.length > 0 || canGlobalUndo
-  const canRedo = futureRef.current.length > 0 || canGlobalRedo
+  const canUndo = localHistory.canUndo || canGlobalUndo
+  const canRedo = localHistory.canRedo || canGlobalRedo
   const lineCount = value.split('\n').length
   const charCount = value.replace(/\s/g, '').length
 

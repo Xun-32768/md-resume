@@ -12,17 +12,24 @@ import {
   Upload,
 } from 'lucide-react'
 import { SAMPLE_TEMPLATES } from '../data/templates'
-import { parsePdfToMarkdown } from '../utils/pdfImport'
+import type { ResumePhoto, ResumeStyle } from '../types/resume'
 
 interface TopBarProps {
   resumeTitle: string
   saveStatus: 'saved' | 'saving' | 'error'
+  onRetrySave: () => void
   onRenameResume: (title: string) => void
   onBackHome: () => void
   showStyleBar: boolean
   onToggleStyleBar: () => void
   onSelectTemplate: (content: string) => void
-  onImportContent: (content: string, sourceLabel: string) => void
+  onImportContent: (payload: {
+    markdown: string
+    sourceLabel: string
+    style?: Partial<ResumeStyle>
+    photo?: ResumePhoto
+    toastMessage?: string
+  }) => void
   onNotify: (message: string) => void
   onExportMarkdown: () => void
   onExportPdf: () => void
@@ -31,6 +38,7 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   resumeTitle,
   saveStatus,
+  onRetrySave,
   onRenameResume,
   onBackHome,
   showStyleBar,
@@ -56,8 +64,20 @@ export const TopBar: React.FC<TopBarProps> = ({
     if (isPdf) {
       setImportingPdf(true)
       try {
-        const md = await parsePdfToMarkdown(file)
-        onImportContent(md, 'PDF')
+        const { parsePdfResume } = await import('../utils/pdfImport')
+        const parsed = await parsePdfResume(file)
+        const restored: string[] = ['结构排版']
+        if (parsed.summary.hasBold) restored.push('加粗')
+        if (parsed.summary.hasLinks) restored.push('链接')
+        if (parsed.summary.hasAccentColor) restored.push('主题色')
+        if (parsed.summary.hasPhoto) restored.push('个人照片')
+        onImportContent({
+          markdown: parsed.markdown,
+          sourceLabel: 'PDF',
+          style: parsed.style,
+          photo: parsed.photo,
+          toastMessage: `已导入 PDF（还原：${restored.join(' / ')}，可按 Ctrl+Z 撤回）`,
+        })
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'PDF 解析失败，请确认文件未加密且包含可选中文本。'
         onNotify(msg)
@@ -70,7 +90,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     const reader = new FileReader()
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        onImportContent(reader.result, 'Markdown')
+        onImportContent({ markdown: reader.result, sourceLabel: 'Markdown' })
       }
     }
     reader.readAsText(file, 'utf-8')
@@ -136,7 +156,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span>保存中...</span>
               </>
             ) : saveStatus === 'error' ? (
-              <span className="text-rose-500">保存失败，请检查网络</span>
+              <button
+                type="button"
+                onClick={onRetrySave}
+                className="text-rose-600 underline underline-offset-2 hover:text-rose-700"
+              >
+                保存失败，点击重试
+              </button>
             ) : (
               <>
                 <Check className="h-3 w-3 text-emerald-500" />

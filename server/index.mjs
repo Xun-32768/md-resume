@@ -16,6 +16,10 @@ import { db } from './db.mjs'
 
 const PORT = Number(process.env.PORT || 3001)
 const INVITE_CODE = (process.env.INVITE_CODE || '').trim()
+const MAX_TITLE_LENGTH = 120
+const MAX_MARKDOWN_LENGTH = 300_000
+const MAX_PHOTO_DATAURL_LENGTH = 3_000_000
+const PHOTO_DATAURL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/
 
 const DEFAULT_STYLE = {
   template: 'modern',
@@ -26,6 +30,12 @@ const DEFAULT_STYLE = {
   textColor: '#1f2937',
   pagePadding: 40,
 }
+
+const VALID_TEMPLATES = new Set(['modern', 'classic', 'minimal'])
+const VALID_FONTS = new Set(['noto-sans', 'noto-serif', 'system-sans', 'editorial', 'mono-tech'])
+const VALID_SHAPES = new Set(['rect', 'rounded', 'circle'])
+const VALID_POSITIONS = new Set(['left', 'right'])
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
 const STARTER_MARKDOWN = `# 你的姓名
 
@@ -48,14 +58,108 @@ const STARTER_MARKDOWN = `# 你的姓名
 `
 
 const app = express()
-app.use(express.json({ limit: '5mb' }))
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
+
+// Security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+  next()
+})
+
+app.use(express.json({ limit: '4mb' }))
 app.use(cookieParser())
+
+// Lightweight in-memory sliding-window rate limiter (zero extra deps)
+function createRateLimiter({ windowMs, maxRequests, message }) {
+  const hits = new Map()
+
+  // Periodic cleanup to keep memory tiny on 2GB server
+  const timer = setInterval(() => {
+    const cutoff = Date.now() - windowMs
+    for (const [key, timestamps] of hits.entries()) {
+      const recent = timestamps.filter((t) => t > cutoff)
+      if (recent.length === 0) hits.delete(key)
+      else hits.set(key, recent)
+    }
+  }, Math.min(windowMs, 5 * 60 * 1000))
+  timer.unref?.()
+
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown'
+    const now = Date.now()
+    const cutoff = now - windowMs
+    const recent = (hits.get(ip) || []).filter((t) => t > cutoff)
+    if (recent.length >= maxRequests) {
+      return res.status(429).json({ error: message })
+    }
+    recent.push(now)
+    hits.set(ip, recent)
+    return next()
+  }
+}
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 20,
+  message: '登录尝试过于频繁，请 15 分钟后再试',
+})
+
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  maxRequests: 15,
+  message: '当前网络注册过于频繁，请稍后再试',
+})
+
+function clamp(value, min, max, fallback) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return fallback
+  return Math.min(max, Math.max(min, num))
+}
+
+function sanitizeStyle(input, base = DEFAULT_STYLE) {
+  const src = input && typeof input === 'object' ? input : {}
+  return {
+    template: VALID_TEMPLATES.has(src.template) ? src.template : base.template,
+    fontFamily: VALID_FONTS.has(src.fontFamily) ? src.fontFamily : base.fontFamily,
+    fontSize: clamp(src.fontSize, 12, 18, base.fontSize),
+    lineHeight: clamp(src.lineHeight, 1.2, 2.2, base.lineHeight),
+    accentColor:
+      typeof src.accentColor === 'string' && HEX_COLOR_RE.test(src.accentColor)
+        ? src.accentColor
+        : base.accentColor,
+    textColor:
+      typeof src.textColor === 'string' && HEX_COLOR_RE.test(src.textColor)
+        ? src.textColor
+        : base.textColor,
+    pagePadding: clamp(src.pagePadding, 24, 56, base.pagePadding),
+  }
+}
+
+function sanitizePhoto(input) {
+  if (!input) return null
+  if (typeof input !== 'object') {
+    throw new Error('照片数据格式无效')
+  }
+  const dataUrl = String(input.dataUrl || '')
+  if (dataUrl.length > MAX_PHOTO_DATAURL_LENGTH || !PHOTO_DATAURL_RE.test(dataUrl)) {
+    throw new Error('照片格式无效或大小超出限制（仅支持 JPG/PNG/WebP）')
+  }
+  return {
+    dataUrl,
+    width: clamp(input.width, 60, 160, 92),
+    shape: VALID_SHAPES.has(input.shape) ? input.shape : 'rounded',
+    position: VALID_POSITIONS.has(input.position) ? input.position : 'right',
+  }
+}
 
 function mapResumeRow(row) {
   let style = DEFAULT_STYLE
   let photo = undefined
   try {
-    style = { ...DEFAULT_STYLE, ...JSON.parse(row.style_json) }
+    style = sanitizeStyle(JSON.parse(row.style_json))
   } catch {
     style = DEFAULT_STYLE
   }
@@ -76,6 +180,13 @@ function mapResumeRow(row) {
     updatedAt: row.updated_at,
   }
 }
+
+// =========================================================
+// Health Check
+// =========================================================
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', timestamp: Date.now() })
+})
 
 // =========================================================
 // Auth Routes
@@ -99,7 +210,7 @@ app.get('/api/auth/me', (req, res) => {
   })
 })
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
   try {
     const rawUsername = String(req.body?.username || '').trim()
     const password = String(req.body?.password || '')
@@ -130,7 +241,6 @@ app.post('/api/auth/register', async (req, res) => {
       'INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)'
     ).run(userId, rawUsername, passwordHash, now)
 
-    // Seed one starter resume for the new user
     const starterId = crypto.randomUUID()
     db.prepare(
       `INSERT INTO resumes (id, user_id, title, markdown, style_json, photo_json, created_at, updated_at)
@@ -155,7 +265,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 })
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const rawUsername = String(req.body?.username || '').trim()
     const password = String(req.body?.password || '')
@@ -186,6 +296,39 @@ app.post('/api/auth/login', async (req, res) => {
   }
 })
 
+app.post('/api/auth/password', requireAuth, async (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '')
+    const newPassword = String(req.body?.newPassword || '')
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: '请填写当前密码和新密码' })
+    }
+    if (newPassword.length < 6 || newPassword.length > 64) {
+      return res.status(400).json({ error: '新密码长度需在 6～64 个字符之间' })
+    }
+
+    const userRow = db
+      .prepare('SELECT id, password_hash FROM users WHERE id = ?')
+      .get(req.user.id)
+    if (!userRow) {
+      return res.status(401).json({ error: '账号不存在' })
+    }
+
+    const valid = await bcrypt.compare(currentPassword, userRow.password_hash)
+    if (!valid) {
+      return res.status(400).json({ error: '当前密码不正确' })
+    }
+
+    const newHash = await bcrypt.hash(newPassword, 10)
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, req.user.id)
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error('[password update error]', err)
+    return res.status(500).json({ error: '修改密码失败，请稍后重试' })
+  }
+})
+
 app.post('/api/auth/logout', (_req, res) => {
   clearAuthCookie(res)
   return res.json({ ok: true })
@@ -208,94 +351,109 @@ app.get('/api/resumes', requireAuth, (req, res) => {
 })
 
 app.post('/api/resumes', requireAuth, (req, res) => {
-  const now = Date.now()
-  const id = crypto.randomUUID()
-  const title = String(req.body?.title || '未命名简历').trim() || '未命名简历'
-  const markdown = typeof req.body?.markdown === 'string' ? req.body.markdown : STARTER_MARKDOWN
-  const style = { ...DEFAULT_STYLE, ...(req.body?.style || {}) }
-  const photo = req.body?.photo ?? null
+  try {
+    const now = Date.now()
+    const id = crypto.randomUUID()
+    const title = String(req.body?.title || '未命名简历').trim().slice(0, MAX_TITLE_LENGTH) || '未命名简历'
+    const markdown =
+      typeof req.body?.markdown === 'string' ? req.body.markdown : STARTER_MARKDOWN
+    if (markdown.length > MAX_MARKDOWN_LENGTH) {
+      return res.status(400).json({ error: '简历内容超出长度限制' })
+    }
+    const style = sanitizeStyle(req.body?.style)
+    const photo = sanitizePhoto(req.body?.photo)
 
-  db.prepare(
-    `INSERT INTO resumes (id, user_id, title, markdown, style_json, photo_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    req.user.id,
-    title,
-    markdown,
-    JSON.stringify(style),
-    photo ? JSON.stringify(photo) : null,
-    now,
-    now
-  )
-
-  return res.status(201).json({
-    resume: {
+    db.prepare(
+      `INSERT INTO resumes (id, user_id, title, markdown, style_json, photo_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
       id,
+      req.user.id,
       title,
       markdown,
-      style,
-      photo: photo || undefined,
-      createdAt: now,
-      updatedAt: now,
-    },
-  })
+      JSON.stringify(style),
+      photo ? JSON.stringify(photo) : null,
+      now,
+      now
+    )
+
+    return res.status(201).json({
+      resume: {
+        id,
+        title,
+        markdown,
+        style,
+        photo: photo || undefined,
+        createdAt: now,
+        updatedAt: now,
+      },
+    })
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : '创建简历失败' })
+  }
 })
 
 app.put('/api/resumes/:id', requireAuth, (req, res) => {
-  const resumeId = req.params.id
-  const existing = db
-    .prepare(
-      `SELECT id, title, markdown, style_json, photo_json, created_at, updated_at
-       FROM resumes
+  try {
+    const resumeId = req.params.id
+    const existing = db
+      .prepare(
+        `SELECT id, title, markdown, style_json, photo_json, created_at, updated_at
+         FROM resumes
+         WHERE id = ? AND user_id = ?`
+      )
+      .get(resumeId, req.user.id)
+
+    if (!existing) {
+      return res.status(404).json({ error: '简历不存在或无权访问' })
+    }
+
+    const current = mapResumeRow(existing)
+    const title =
+      typeof req.body?.title === 'string' && req.body.title.trim()
+        ? req.body.title.trim().slice(0, MAX_TITLE_LENGTH)
+        : current.title
+    const markdown =
+      typeof req.body?.markdown === 'string' ? req.body.markdown : current.markdown
+    if (markdown.length > MAX_MARKDOWN_LENGTH) {
+      return res.status(400).json({ error: '简历内容超出长度限制' })
+    }
+    const style =
+      req.body?.style && typeof req.body.style === 'object'
+        ? sanitizeStyle(req.body.style, current.style)
+        : current.style
+    const hasPhotoField = Object.prototype.hasOwnProperty.call(req.body || {}, 'photo')
+    const photo = hasPhotoField ? sanitizePhoto(req.body.photo) : current.photo ?? null
+    const updatedAt = Date.now()
+
+    db.prepare(
+      `UPDATE resumes
+       SET title = ?, markdown = ?, style_json = ?, photo_json = ?, updated_at = ?
        WHERE id = ? AND user_id = ?`
-    )
-    .get(resumeId, req.user.id)
-
-  if (!existing) {
-    return res.status(404).json({ error: '简历不存在或无权访问' })
-  }
-
-  const current = mapResumeRow(existing)
-  const title =
-    typeof req.body?.title === 'string' && req.body.title.trim()
-      ? req.body.title.trim()
-      : current.title
-  const markdown =
-    typeof req.body?.markdown === 'string' ? req.body.markdown : current.markdown
-  const style =
-    req.body?.style && typeof req.body.style === 'object'
-      ? { ...DEFAULT_STYLE, ...req.body.style }
-      : current.style
-  const hasPhotoField = Object.prototype.hasOwnProperty.call(req.body || {}, 'photo')
-  const photo = hasPhotoField ? req.body.photo ?? null : current.photo ?? null
-  const updatedAt = Date.now()
-
-  db.prepare(
-    `UPDATE resumes
-     SET title = ?, markdown = ?, style_json = ?, photo_json = ?, updated_at = ?
-     WHERE id = ? AND user_id = ?`
-  ).run(
-    title,
-    markdown,
-    JSON.stringify(style),
-    photo ? JSON.stringify(photo) : null,
-    updatedAt,
-    resumeId,
-    req.user.id
-  )
-
-  return res.json({
-    resume: {
-      id: resumeId,
+    ).run(
       title,
       markdown,
-      style,
-      photo: photo || undefined,
-      createdAt: current.createdAt,
+      JSON.stringify(style),
+      photo ? JSON.stringify(photo) : null,
       updatedAt,
-    },
-  })
+      resumeId,
+      req.user.id
+    )
+
+    return res.json({
+      resume: {
+        id: resumeId,
+        title,
+        markdown,
+        style,
+        photo: photo || undefined,
+        createdAt: current.createdAt,
+        updatedAt,
+      },
+    })
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : '保存简历失败' })
+  }
 })
 
 app.delete('/api/resumes/:id', requireAuth, (req, res) => {
@@ -310,21 +468,62 @@ app.delete('/api/resumes/:id', requireAuth, (req, res) => {
   return res.json({ ok: true })
 })
 
+// Return clean JSON errors for oversized payloads or invalid JSON
+app.use((err, _req, res, next) => {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: '上传内容过大，请压缩图片后重试' })
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    return res.status(400).json({ error: '请求数据格式无效' })
+  }
+  return next(err)
+})
+
 // =========================================================
-// Serve Production Frontend (dist/)
+// Serve Production Frontend (dist/) with Smart Caching
 // =========================================================
 const distDir = path.resolve(process.cwd(), 'dist')
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir))
+  app.use(
+    '/assets',
+    express.static(path.join(distDir, 'assets'), {
+      maxAge: '365d',
+      immutable: true,
+    })
+  )
+  app.use(
+    express.static(distDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache')
+        }
+      },
+    })
+  )
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next()
+    res.setHeader('Cache-Control', 'no-cache')
     return res.sendFile(path.join(distDir, 'index.html'))
   })
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[md-resume] Server running at http://localhost:${PORT}`)
   if (INVITE_CODE) {
     console.log('[md-resume] Registration invite code protection: ENABLED')
   }
 })
+
+function shutdown() {
+  server.close(() => {
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+    process.exit(0)
+  })
+}
+
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)

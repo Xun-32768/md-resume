@@ -1,32 +1,44 @@
-# React + TypeScript + Vite
+# MD 简历工坊
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+一款轻量、支持多用户隔离存储的 Markdown 在线简历编辑器，适合个人或部署在 2G 内存小服务器上与朋友共享使用。
 
-Currently, two official plugins are available:
+## 核心功能
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **双模式 Markdown 编辑**：支持「预览模式编辑（所见即所得）」与「代码模式编辑（Markdown 源码）」实时双向同步，支持 `Ctrl+Z` / `Ctrl+Y` 撤回重做与 `Ctrl+S` 立即保存。
+- **实时 A4 简历预览**：3 套内置简历风格（现代简约 / 经典商务 / 极简留白），支持单行三栏居中对齐（`左 | 中 | 右`）与两栏左右对齐（`左 | 右`）。
+- **精细排版调节**：自由调整字体、字号、主题色、正文字色、行间距、页边距。
+- **个人照片支持**：支持上传 JPG/PNG/WebP（限制 ≤ 2MB，自动等比优化），支持调整照片大小、矩形/圆角/圆形与居左/居右布局。
+- **导入与导出**：支持导出矢量高清 PDF、导出/导入 `.md` 文件，以及浏览器本地智能解析导入 `.pdf` 简历。
+- **多简历管理与用户隔离**：内置 Node.js + SQLite 后端，支持账号注册/登录、修改密码、邀请码开关、多份简历云端隔离存储与跨设备同步。
 
-## React Compiler
+## 本地开发
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+需要 Node.js 22+（使用内置 `node:sqlite`）。
 
-## Expanding the Oxlint configuration
+```bash
+npm install
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+# 终端 1：启动后端 API（默认 3001 端口）
+npm run server
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+# 终端 2：启动前端开发服务器（默认 5173 端口，自动代理 /api）
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## 服务器部署（2G 内存友好）
+
+### 方式一：Docker Compose（推荐）
+
+```bash
+docker compose up -d --build
+```
+
+默认监听 `3001` 端口，数据库自动持久化在 `./data/md-resume.db`。如需限制仅朋友可注册，可在 `docker-compose.yml` 中配置 `INVITE_CODE`。
+
+### 方式二：Node.js 22+ 直接运行
+
+```bash
+npm ci
+npm run build
+PORT=3001 INVITE_CODE=可选邀请码 node server/index.mjs
+```
