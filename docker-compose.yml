@@ -1,0 +1,16 @@
+services:
+  md-resume:
+    build: .
+    container_name: md-resume
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      DATA_DIR: "/app/data"
+      # 可选：取消下方注释设置邀请码，仅拿到邀请码的朋友才能注册
+      # INVITE_CODE: "my-friend-2026"
+      # 如果通过 HTTPS 反向代理访问，可设为 true
+      # COOKIE_SECURE: "true"
+    volumes:
+      - ./data:/app/data
