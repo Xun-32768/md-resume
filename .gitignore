@@ -24,4 +24,4 @@ dist-ssr
 *.sw?
 
 # Local SQLite database & secrets
-data/
+/data/
