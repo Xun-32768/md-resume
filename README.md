@@ -25,9 +25,19 @@ npm run server
 npm run dev
 ```
 
-## 服务器部署（2G 内存友好）
+## 服务器部署（Ubuntu 24 / 2G 内存友好）
 
-### 方式一：Docker Compose（推荐）
+### 方式一：Ubuntu 一键部署脚本（最推荐，常驻仅 ~40MB 内存）
+
+在 Ubuntu 服务器上直接运行（把 `friend2026` 换成你想设置的注册邀请码）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xun-32768/md-resume/master/deploy-ubuntu.sh | sudo INVITE_CODE=friend2026 bash
+```
+
+脚本会自动完成：2G 内存自动配 Swap → 安装 Node.js 22 → 拉取代码并打包 → 配置邀请码与 `systemd` 开机自启 → 放行 `ufw` 3001 端口并验证健康检查。
+
+### 方式二：Docker Compose
 
 ```bash
 docker compose up -d --build
@@ -35,7 +45,7 @@ docker compose up -d --build
 
 默认监听 `3001` 端口，数据库自动持久化在 `./data/md-resume.db`。如需限制仅朋友可注册，可在 `docker-compose.yml` 中配置 `INVITE_CODE`。
 
-### 方式二：Node.js 22+ 直接运行
+### 方式三：Node.js 22+ 手动运行
 
 ```bash
 npm ci
