@@ -74,11 +74,24 @@ export function markdownToHtml(markdown: string, forPreview = false): string {
     }
   })
 
-  // Enhance single-line paragraphs (excluding contact bar) with `|` into 2-column or 3-column rows
+  // Enhance single-line paragraphs (excluding contact bar) with `|` into 2-column or 3-column rows,
+  // and split multi-line `<br>` paragraphs into line blocks so multi-page breaks happen line-by-line cleanly.
   container.querySelectorAll('p').forEach((p) => {
     if (p.classList.contains('resume-contact')) return
     if (p.closest('blockquote, li, td, th')) return
-    if (p.querySelector('br')) return
+    if (p.querySelector('br')) {
+      const group = document.createElement('div')
+      group.className = 'resume-br-group'
+      const segments = p.innerHTML.split(/<br\s*\/?>/i)
+      segments.forEach((seg) => {
+        const lineDiv = document.createElement('div')
+        lineDiv.className = 'resume-br-line'
+        lineDiv.innerHTML = seg.trim() || '&nbsp;'
+        group.appendChild(lineDiv)
+      })
+      p.replaceWith(group)
+      return
+    }
     const parts = splitPipeColumns(p.innerHTML)
     if (parts.length === 2) {
       p.classList.add('resume-row-2')

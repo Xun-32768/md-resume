@@ -704,6 +704,7 @@ export function App() {
                 markdown={activeResume.markdown}
                 style={activeResume.style}
                 photo={activeResume.photo}
+                onPhotoChange={handlePhotoChange}
               />
             </div>
           </main>

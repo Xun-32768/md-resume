@@ -29,6 +29,26 @@ export interface ResumePhoto {
   width: number
   shape: PhotoShape
   position: PhotoPosition
+  x?: number
+  y?: number
+}
+
+export const A4_WIDTH_PX = 794
+export const A4_HEIGHT_PX = 1123
+
+export function resolvePhotoCoords(
+  photo: ResumePhoto,
+  pagePadding: number
+): { x: number; y: number } {
+  const x =
+    typeof photo.x === 'number' && Number.isFinite(photo.x)
+      ? photo.x
+      : photo.position === 'left'
+        ? pagePadding
+        : Math.max(0, A4_WIDTH_PX - pagePadding - photo.width)
+  const y =
+    typeof photo.y === 'number' && Number.isFinite(photo.y) ? photo.y : pagePadding
+  return { x, y }
 }
 
 export interface SavedResume {

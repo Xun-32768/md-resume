@@ -147,12 +147,19 @@ function sanitizePhoto(input) {
   if (dataUrl.length > MAX_PHOTO_DATAURL_LENGTH || !PHOTO_DATAURL_RE.test(dataUrl)) {
     throw new Error('照片格式无效或大小超出限制（仅支持 JPG/PNG/WebP）')
   }
-  return {
+  const result = {
     dataUrl,
-    width: clamp(input.width, 60, 160, 92),
+    width: clamp(input.width, 48, 240, 92),
     shape: VALID_SHAPES.has(input.shape) ? input.shape : 'rounded',
     position: VALID_POSITIONS.has(input.position) ? input.position : 'right',
   }
+  if (input.x !== undefined && Number.isFinite(Number(input.x))) {
+    result.x = clamp(input.x, 0, 794, 0)
+  }
+  if (input.y !== undefined && Number.isFinite(Number(input.y))) {
+    result.y = clamp(input.y, 0, 4000, 0)
+  }
+  return result
 }
 
 function mapResumeRow(row) {

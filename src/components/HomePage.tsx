@@ -21,6 +21,7 @@ import {
 import { SAMPLE_TEMPLATES } from '../data/templates'
 import {
   getFontStack,
+  resolvePhotoCoords,
   type ResumePhoto,
   type ResumeStyle,
   type ResumeTemplateId,
@@ -547,16 +548,27 @@ const ResumeCard: React.FC<ResumeCardProps> = ({
           >
             <article
               style={cssVars}
-              className={`resume-paper resume-template-${resume.style.template} bg-white`}
+              className={`resume-paper resume-template-${resume.style.template} relative bg-white`}
             >
-              {resume.photo && (
-                <div
-                  className={`resume-photo-wrapper resume-photo-${resume.photo.position} resume-photo-${resume.photo.shape}`}
-                  style={{ width: `${resume.photo.width}px` }}
-                >
-                  <img src={resume.photo.dataUrl} alt="个人照片" className="resume-photo-img" />
-                </div>
-              )}
+              {resume.photo && (() => {
+                const pos = resolvePhotoCoords(resume.photo, resume.style.pagePadding)
+                return (
+                  <div
+                    className={`resume-photo-wrapper resume-photo-${resume.photo.shape}`}
+                    style={
+                      {
+                        width: `${resume.photo.width}px`,
+                        '--photo-x': `${pos.x}px`,
+                        '--photo-y': `${pos.y}px`,
+                      } as React.CSSProperties
+                    }
+                  >
+                    <div className="resume-photo-frame">
+                      <img src={resume.photo.dataUrl} alt="个人照片" className="resume-photo-img" />
+                    </div>
+                  </div>
+                )
+              })()}
               <div
                 className="resume-content"
                 dangerouslySetInnerHTML={{ __html: html }}

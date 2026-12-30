@@ -9,11 +9,11 @@ import {
   Type,
 } from 'lucide-react'
 import {
+  A4_WIDTH_PX,
   ACCENT_SWATCHES,
   FONT_OPTIONS,
   TEXT_SWATCHES,
   type FontOptionId,
-  type PhotoPosition,
   type PhotoShape,
   type ResumePhoto,
   type ResumeStyle,
@@ -52,13 +52,16 @@ export const StyleBar: React.FC<StyleBarProps> = ({
     if (!file) return
     try {
       const dataUrl = await processUploadedPhoto(file)
+      const width = photo?.width ?? 92
       onPhotoChange({
         dataUrl,
-        width: photo?.width ?? 92,
+        width,
         shape: photo?.shape ?? 'rounded',
         position: photo?.position ?? 'right',
+        x: photo?.x ?? Math.max(0, A4_WIDTH_PX - style.pagePadding - width),
+        y: photo?.y ?? style.pagePadding,
       })
-      onNotify('个人照片已添加')
+      onNotify('个人照片已添加，可在右侧预览区直接拖动位置和缩放')
     } catch (err) {
       const msg = err instanceof Error ? err.message : '图片上传失败，请重试。'
       onNotify(msg)
@@ -282,17 +285,22 @@ export const StyleBar: React.FC<StyleBarProps> = ({
               <span className="font-medium text-slate-500">照片大小</span>
               <input
                 type="range"
-                min={60}
-                max={160}
+                min={48}
+                max={240}
                 step={2}
                 value={photo.width}
-                onChange={(e) =>
-                  onPhotoChange({ ...photo, width: Number(e.target.value) })
-                }
+                onChange={(e) => {
+                  const nextW = Number(e.target.value)
+                  const clampedX =
+                    typeof photo.x === 'number'
+                      ? Math.min(A4_WIDTH_PX - nextW, photo.x)
+                      : undefined
+                  onPhotoChange({ ...photo, width: nextW, x: clampedX })
+                }}
                 className="h-1.5 w-20 cursor-pointer accent-blue-600"
                 aria-label="照片宽度"
               />
-              <span className="w-9 text-right font-medium text-slate-700 tabular-nums">
+              <span className="w-10 text-right font-medium text-slate-700 tabular-nums">
                 {photo.width}px
               </span>
             </div>
@@ -320,26 +328,35 @@ export const StyleBar: React.FC<StyleBarProps> = ({
               ))}
             </div>
 
-            <div className="inline-flex rounded-md bg-slate-100 p-0.5">
-              {(
-                [
-                  { id: 'left', label: '居左' },
-                  { id: 'right', label: '居右' },
-                ] as { id: PhotoPosition; label: string }[]
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onPhotoChange({ ...photo, position: item.id })}
-                  className={`rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
-                    photo.position === item.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+            <div className="inline-flex rounded-md bg-slate-100 p-0.5" title="快捷吸附位置（也可在右侧自由拖动）">
+              <button
+                type="button"
+                onClick={() =>
+                  onPhotoChange({
+                    ...photo,
+                    position: 'left',
+                    x: style.pagePadding,
+                    y: style.pagePadding,
+                  })
+                }
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-white hover:text-slate-900"
+              >
+                左上
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onPhotoChange({
+                    ...photo,
+                    position: 'right',
+                    x: Math.max(0, A4_WIDTH_PX - style.pagePadding - photo.width),
+                    y: style.pagePadding,
+                  })
+                }
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-white hover:text-slate-900"
+              >
+                右上
+              </button>
             </div>
 
             <button
