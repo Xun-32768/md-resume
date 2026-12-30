@@ -1,10 +1,12 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { AuthPage } from './components/AuthPage'
+import { ChangelogModal } from './components/ChangelogModal'
 import { HomePage } from './components/HomePage'
 import { ResumePreview } from './components/ResumePreview'
 import { StyleBar } from './components/StyleBar'
 import { TopBar } from './components/TopBar'
+import { CURRENT_VERSION } from './data/changelog'
 import {
   DEFAULT_STYLE,
   type EditorMode,
@@ -29,9 +31,26 @@ const EditorPane = lazy(() =>
 )
 
 const STORAGE_MODE_KEY = 'md-resume:mode:v1'
+const STORAGE_SEEN_VERSION_KEY = 'md-resume:seen-version:v1'
 const MAX_HISTORY = 100
 const HISTORY_COALESCE_MS = 500
 const AUTOSAVE_DEBOUNCE_MS = 500
+
+function hasUnseenVersion(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_SEEN_VERSION_KEY) !== CURRENT_VERSION
+  } catch {
+    return false
+  }
+}
+
+function markVersionAsSeen(): void {
+  try {
+    localStorage.setItem(STORAGE_SEEN_VERSION_KEY, CURRENT_VERSION)
+  } catch {
+    // ignore
+  }
+}
 
 function loadStoredMode(): EditorMode {
   try {
@@ -56,6 +75,9 @@ export function App() {
   const [showStyleBar, setShowStyleBar] = useState<boolean>(true)
   const [splitPercent, setSplitPercent] = useState<number>(46)
   const [toast, setToast] = useState<string | null>(null)
+  const [changelogOpen, setChangelogOpen] = useState<boolean>(hasUnseenVersion)
+  const [isAutoChangelog, setIsAutoChangelog] = useState<boolean>(hasUnseenVersion)
+  const [hasUnreadChangelog, setHasUnreadChangelog] = useState<boolean>(hasUnseenVersion)
   const isDraggingRef = useRef<boolean>(false)
   const workspaceRef = useRef<HTMLDivElement>(null)
 
@@ -564,6 +586,17 @@ export function App() {
     }, 500)
   }, [activeResume])
 
+  const handleOpenChangelog = useCallback(() => {
+    setIsAutoChangelog(false)
+    setChangelogOpen(true)
+  }, [])
+
+  const handleCloseChangelog = useCallback(() => {
+    markVersionAsSeen()
+    setHasUnreadChangelog(false)
+    setChangelogOpen(false)
+  }, [])
+
   // Split pane dragging
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
@@ -628,6 +661,8 @@ export function App() {
           onDeleteResume={handleDeleteResume}
           onImportAsNew={handleImportAsNew}
           onMigrateLocalResumes={handleMigrateLocalResumes}
+          hasUnreadChangelog={hasUnreadChangelog}
+          onOpenChangelog={handleOpenChangelog}
           onNotify={showToast}
         />
       ) : (
@@ -709,6 +744,14 @@ export function App() {
             </div>
           </main>
         </div>
+      )}
+
+      {/* Update Changelog Modal */}
+      {changelogOpen && (
+        <ChangelogModal
+          isAutoPopup={isAutoChangelog}
+          onClose={handleCloseChangelog}
+        />
       )}
 
       {/* Toast notification */}

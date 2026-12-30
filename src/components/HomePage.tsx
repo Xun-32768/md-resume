@@ -9,6 +9,7 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  Megaphone,
   Pencil,
   Plus,
   Search,
@@ -18,6 +19,7 @@ import {
   User,
   X,
 } from 'lucide-react'
+import { CURRENT_VERSION } from '../data/changelog'
 import { SAMPLE_TEMPLATES } from '../data/templates'
 import {
   getFontStack,
@@ -52,6 +54,8 @@ interface HomePageProps {
     toastMessage?: string
   }) => void
   onMigrateLocalResumes: (resumes: SavedResume[]) => Promise<void>
+  hasUnreadChangelog: boolean
+  onOpenChangelog: () => void
   onNotify: (message: string) => void
 }
 
@@ -91,6 +95,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   onDeleteResume,
   onImportAsNew,
   onMigrateLocalResumes,
+  hasUnreadChangelog,
+  onOpenChangelog,
   onNotify,
 }) => {
   const [query, setQuery] = useState('')
@@ -318,6 +324,23 @@ export const HomePage: React.FC<HomePageProps> = ({
                 </>
               )}
             </div>
+
+            {/* Update Changelog Button */}
+            <button
+              type="button"
+              onClick={onOpenChangelog}
+              title={`查看 v${CURRENT_VERSION} 更新公告与历史记录`}
+              className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+            >
+              <Megaphone className="h-3.5 w-3.5 text-blue-600" />
+              <span className="hidden lg:inline">更新公告</span>
+              <span className="rounded bg-slate-100 px-1 py-0.5 text-[10px] font-semibold text-slate-500">
+                v{CURRENT_VERSION}
+              </span>
+              {hasUnreadChangelog && (
+                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-rose-500" />
+              )}
+            </button>
 
             {/* Current user, Password & Logout */}
             <div className="ml-1 flex items-center gap-1.5 border-l border-slate-200 pl-2.5">
