@@ -35,6 +35,16 @@ db.exec(`
     ON resumes (user_id, updated_at DESC);
 `)
 
+// Non-destructive migration for security question columns on existing databases
+const userColumns = db.prepare('PRAGMA table_info(users)').all()
+const colNames = new Set(userColumns.map((c) => c.name))
+if (!colNames.has('security_question')) {
+  db.exec('ALTER TABLE users ADD COLUMN security_question TEXT')
+}
+if (!colNames.has('security_answer_hash')) {
+  db.exec('ALTER TABLE users ADD COLUMN security_answer_hash TEXT')
+}
+
 export function getDataDir() {
   return dataDir
 }

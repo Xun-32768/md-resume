@@ -654,8 +654,12 @@ export function App() {
       {!activeResume ? (
         <HomePage
           username={user.username}
+          securityQuestion={user.securityQuestion}
           resumes={resumes}
           onLogout={handleLogout}
+          onSecurityQuestionUpdated={(q) =>
+            setUser((prev) => (prev ? { ...prev, securityQuestion: q } : prev))
+          }
           onOpenResume={openResumeById}
           onCreateResume={handleCreateResume}
           onDuplicateResume={handleDuplicateResume}

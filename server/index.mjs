@@ -16,6 +16,7 @@ import { db } from './db.mjs'
 
 const PORT = Number(process.env.PORT || 3001)
 const INVITE_CODE = (process.env.INVITE_CODE || '').trim()
+const ADMIN_RESET_KEY = (process.env.ADMIN_RESET_KEY || '').trim()
 const MAX_TITLE_LENGTH = 120
 const MAX_MARKDOWN_LENGTH = 300_000
 const MAX_PHOTO_DATAURL_LENGTH = 3_000_000
@@ -113,6 +114,12 @@ const registerLimiter = createRateLimiter({
   message: '当前网络注册过于频繁，请稍后再试',
 })
 
+const resetLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 15,
+  message: '重置密码尝试过于频繁，请 15 分钟后再试',
+})
+
 function clamp(value, min, max, fallback) {
   const num = Number(value)
   if (!Number.isFinite(num)) return fallback
@@ -205,14 +212,18 @@ app.get('/api/auth/me', (req, res) => {
     return res.json({ user: null, inviteRequired: Boolean(INVITE_CODE) })
   }
   const userRow = db
-    .prepare('SELECT id, username, created_at FROM users WHERE id = ?')
+    .prepare('SELECT id, username, security_question, created_at FROM users WHERE id = ?')
     .get(payload.id)
   if (!userRow) {
     clearAuthCookie(res)
     return res.json({ user: null, inviteRequired: Boolean(INVITE_CODE) })
   }
   return res.json({
-    user: { id: userRow.id, username: userRow.username },
+    user: {
+      id: userRow.id,
+      username: userRow.username,
+      securityQuestion: userRow.security_question || null,
+    },
     inviteRequired: Boolean(INVITE_CODE),
   })
 })
@@ -222,6 +233,8 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     const rawUsername = String(req.body?.username || '').trim()
     const password = String(req.body?.password || '')
     const inviteCode = String(req.body?.inviteCode || '').trim()
+    const securityQuestion = String(req.body?.securityQuestion || '').trim().slice(0, 80)
+    const securityAnswer = String(req.body?.securityAnswer || '').trim()
 
     if (INVITE_CODE && inviteCode !== INVITE_CODE) {
       return res.status(403).json({ error: '邀请码不正确，请联系管理员获取' })
@@ -231,6 +244,9 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     }
     if (password.length < 6 || password.length > 64) {
       return res.status(400).json({ error: '密码长度需在 6～64 个字符之间' })
+    }
+    if ((securityQuestion && !securityAnswer) || (!securityQuestion && securityAnswer)) {
+      return res.status(400).json({ error: '密保问题与密保答案需要同时填写（或同时留空）' })
     }
 
     const existing = db
@@ -242,11 +258,23 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
 
     const userId = crypto.randomUUID()
     const passwordHash = await bcrypt.hash(password, 10)
+    const securityAnswerHash =
+      securityQuestion && securityAnswer
+        ? await bcrypt.hash(securityAnswer.toLowerCase(), 10)
+        : null
     const now = Date.now()
 
     db.prepare(
-      'INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)'
-    ).run(userId, rawUsername, passwordHash, now)
+      `INSERT INTO users (id, username, password_hash, security_question, security_answer_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      rawUsername,
+      passwordHash,
+      securityQuestion || null,
+      securityAnswerHash,
+      now
+    )
 
     const starterId = crypto.randomUUID()
     const d = new Date(now)
@@ -264,7 +292,11 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
       now
     )
 
-    const user = { id: userId, username: rawUsername }
+    const user = {
+      id: userId,
+      username: rawUsername,
+      securityQuestion: securityQuestion || null,
+    }
     const token = signAuthToken(user)
     setAuthCookie(res, token)
     return res.status(201).json({ user })
@@ -284,7 +316,9 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     }
 
     const userRow = db
-      .prepare('SELECT id, username, password_hash FROM users WHERE lower(username) = lower(?)')
+      .prepare(
+        'SELECT id, username, password_hash, security_question FROM users WHERE lower(username) = lower(?)'
+      )
       .get(rawUsername)
     if (!userRow) {
       return res.status(401).json({ error: '用户名或密码错误' })
@@ -295,13 +329,122 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       return res.status(401).json({ error: '用户名或密码错误' })
     }
 
-    const user = { id: userRow.id, username: userRow.username }
+    const user = {
+      id: userRow.id,
+      username: userRow.username,
+      securityQuestion: userRow.security_question || null,
+    }
     const token = signAuthToken(user)
     setAuthCookie(res, token)
     return res.json({ user })
   } catch (err) {
     console.error('[login error]', err)
     return res.status(500).json({ error: '登录失败，请稍后重试' })
+  }
+})
+
+// Query security question for forgot-password flow
+app.post('/api/auth/forgot/question', resetLimiter, (req, res) => {
+  const rawUsername = String(req.body?.username || '').trim()
+  if (!rawUsername) {
+    return res.status(400).json({ error: '请输入用户名' })
+  }
+  const userRow = db
+    .prepare('SELECT id, username, security_question FROM users WHERE lower(username) = lower(?)')
+    .get(rawUsername)
+  if (!userRow) {
+    return res.status(404).json({ error: '未找到该用户名，请检查拼写' })
+  }
+  return res.json({
+    username: userRow.username,
+    hasSecurityQuestion: Boolean(userRow.security_question),
+    securityQuestion: userRow.security_question || null,
+    adminResetEnabled: Boolean(ADMIN_RESET_KEY),
+  })
+})
+
+// Reset password using security answer OR admin reset key
+app.post('/api/auth/reset-password', resetLimiter, async (req, res) => {
+  try {
+    const rawUsername = String(req.body?.username || '').trim()
+    const securityAnswer = String(req.body?.securityAnswer || '').trim()
+    const adminResetKey = String(req.body?.adminResetKey || '').trim()
+    const newPassword = String(req.body?.newPassword || '')
+
+    if (!rawUsername || !newPassword) {
+      return res.status(400).json({ error: '请填写用户名和新密码' })
+    }
+    if (newPassword.length < 6 || newPassword.length > 64) {
+      return res.status(400).json({ error: '新密码长度需在 6～64 个字符之间' })
+    }
+
+    const userRow = db
+      .prepare(
+        'SELECT id, username, security_question, security_answer_hash FROM users WHERE lower(username) = lower(?)'
+      )
+      .get(rawUsername)
+    if (!userRow) {
+      return res.status(404).json({ error: '未找到该用户名' })
+    }
+
+    let verified = false
+    if (ADMIN_RESET_KEY && adminResetKey && adminResetKey === ADMIN_RESET_KEY) {
+      verified = true
+    } else if (userRow.security_answer_hash && securityAnswer) {
+      verified = await bcrypt.compare(securityAnswer.toLowerCase(), userRow.security_answer_hash)
+    } else if (!userRow.security_answer_hash) {
+      return res.status(400).json({
+        error: ADMIN_RESET_KEY
+          ? '该账号未设置密保问题，请填写管理员重置口令'
+          : '该账号尚未设置密保问题，请联系管理员重置密码',
+      })
+    }
+
+    if (!verified) {
+      return res.status(403).json({ error: '密保答案或重置口令不正确' })
+    }
+
+    const newHash = await bcrypt.hash(newPassword, 10)
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, userRow.id)
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error('[reset-password error]', err)
+    return res.status(500).json({ error: '重置密码失败，请稍后重试' })
+  }
+})
+
+// Set or update security question for logged-in user
+app.post('/api/auth/security-question', requireAuth, async (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '')
+    const securityQuestion = String(req.body?.securityQuestion || '').trim().slice(0, 80)
+    const securityAnswer = String(req.body?.securityAnswer || '').trim()
+
+    if (!currentPassword || !securityQuestion || !securityAnswer) {
+      return res.status(400).json({ error: '请填写当前密码、密保问题和密保答案' })
+    }
+
+    const userRow = db
+      .prepare('SELECT id, password_hash FROM users WHERE id = ?')
+      .get(req.user.id)
+    if (!userRow) {
+      return res.status(401).json({ error: '账号不存在' })
+    }
+
+    const valid = await bcrypt.compare(currentPassword, userRow.password_hash)
+    if (!valid) {
+      return res.status(400).json({ error: '当前密码不正确' })
+    }
+
+    const answerHash = await bcrypt.hash(securityAnswer.toLowerCase(), 10)
+    db.prepare(
+      'UPDATE users SET security_question = ?, security_answer_hash = ? WHERE id = ?'
+    ).run(securityQuestion, answerHash, req.user.id)
+
+    return res.json({ ok: true, securityQuestion })
+  } catch (err) {
+    console.error('[security-question error]', err)
+    return res.status(500).json({ error: '保存密保问题失败，请稍后重试' })
   }
 })
 

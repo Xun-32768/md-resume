@@ -12,6 +12,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.4.2',
+    date: '2026-12-31',
+    title: '新增忘记密码与密保自助找回功能',
+    features: [
+      '登录页新增「忘记密码？」找回流程：支持通过个人密保问题自助重置密码，也支持管理员口令（ADMIN_RESET_KEY）或服务端命令行兜底重置。',
+      '注册页与首页右上角「账号安全设置」弹窗新增密保问题设置，老账号登录后可随时补充密保问题。',
+    ],
+    fixes: [],
+  },
+  {
     version: '1.4.1',
     date: '2026-12-31',
     title: '简历按日期自动命名 & 修复 PDF 导入单栏错乱',

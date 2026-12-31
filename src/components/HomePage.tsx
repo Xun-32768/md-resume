@@ -29,7 +29,7 @@ import {
   type ResumeTemplateId,
   type SavedResume,
 } from '../types/resume'
-import { changePasswordApi } from '../utils/api'
+import { changePasswordApi, updateSecurityQuestionApi } from '../utils/api'
 import { markdownToHtml } from '../utils/markdown'
 import {
   clearLegacyLocalResumes,
@@ -39,8 +39,10 @@ import {
 
 interface HomePageProps {
   username: string
+  securityQuestion?: string | null
   resumes: SavedResume[]
   onLogout: () => void
+  onSecurityQuestionUpdated: (question: string) => void
   onOpenResume: (id: string) => void
   onCreateResume: (params?: { title?: string; markdown?: string }) => void
   onDuplicateResume: (id: string) => void
@@ -86,8 +88,10 @@ const BLANK_RESUME_MD = `# 你的姓名
 
 export const HomePage: React.FC<HomePageProps> = ({
   username,
+  securityQuestion,
   resumes,
   onLogout,
+  onSecurityQuestionUpdated,
   onOpenResume,
   onCreateResume,
   onDuplicateResume,
@@ -479,12 +483,18 @@ export const HomePage: React.FC<HomePageProps> = ({
       </main>
 
       {passwordModalOpen && (
-        <ChangePasswordModal
+        <AccountSecurityModal
           username={username}
+          currentSecurityQuestion={securityQuestion}
           onClose={() => setPasswordModalOpen(false)}
-          onSuccess={() => {
+          onPasswordSuccess={() => {
             setPasswordModalOpen(false)
             onNotify('密码修改成功')
+          }}
+          onSecurityQuestionSuccess={(q) => {
+            onSecurityQuestionUpdated(q)
+            setPasswordModalOpen(false)
+            onNotify('密保问题已保存，忘记密码时可自助找回')
           }}
         />
       )}
@@ -682,18 +692,38 @@ const ResumeCard: React.FC<ResumeCardProps> = ({
   )
 }
 
-const ChangePasswordModal: React.FC<{
+const SECURITY_QUESTION_PRESETS = [
+  '你的毕业院校名称是？',
+  '你最喜欢的城市是？',
+  '你第一份工作的公司名是？',
+  '你的出生月份和日期（如 0512）是？',
+]
+
+const AccountSecurityModal: React.FC<{
   username: string
+  currentSecurityQuestion?: string | null
   onClose: () => void
-  onSuccess: () => void
-}> = ({ username, onClose, onSuccess }) => {
+  onPasswordSuccess: () => void
+  onSecurityQuestionSuccess: (question: string) => void
+}> = ({
+  username,
+  currentSecurityQuestion,
+  onClose,
+  onPasswordSuccess,
+  onSecurityQuestionSuccess,
+}) => {
+  const [tab, setTab] = useState<'password' | 'security'>('password')
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const [question, setQuestion] = useState(
+    currentSecurityQuestion || SECURITY_QUESTION_PRESETS[0]
+  )
+  const [answer, setAnswer] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
     if (!currentPassword || !newPassword) {
@@ -711,9 +741,31 @@ const ChangePasswordModal: React.FC<{
     setSubmitting(true)
     try {
       await changePasswordApi({ currentPassword, newPassword })
-      onSuccess()
+      onPasswordSuccess()
     } catch (err) {
       setError(err instanceof Error ? err.message : '修改密码失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleSecuritySubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    if (!currentPassword || !question.trim() || !answer.trim()) {
+      setError('请填写当前密码、密保问题和密保答案')
+      return
+    }
+    setSubmitting(true)
+    try {
+      const res = await updateSecurityQuestionApi({
+        currentPassword,
+        securityQuestion: question.trim(),
+        securityAnswer: answer.trim(),
+      })
+      onSecurityQuestionSuccess(res.securityQuestion)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存密保问题失败')
     } finally {
       setSubmitting(false)
     }
@@ -724,7 +776,7 @@ const ChangePasswordModal: React.FC<{
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
         <div className="mb-4 flex items-center justify-between">
           <div>
-            <h3 className="text-sm font-bold text-slate-900">修改登录密码</h3>
+            <h3 className="text-sm font-bold text-slate-900">账号安全设置</h3>
             <p className="text-[11px] text-slate-500">当前账号：{username}</p>
           </div>
           <button
@@ -736,62 +788,162 @@ const ChangePasswordModal: React.FC<{
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
-            <input
-              type="password"
-              autoComplete="current-password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">新密码（至少 6 位）</label>
-            <input
-              type="password"
-              autoComplete="new-password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
-            <input
-              type="password"
-              autoComplete="new-password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
-            />
-          </div>
+        <div className="mb-4 grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('password')
+              setError(null)
+            }}
+            className={`rounded-md py-1.5 font-semibold transition ${
+              tab === 'password' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            修改密码
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('security')
+              setError(null)
+            }}
+            className={`rounded-md py-1.5 font-semibold transition ${
+              tab === 'security' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            密保问题{currentSecurityQuestion ? '（已设）' : ''}
+          </button>
+        </div>
 
-          {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-              {error}
+        {tab === 'password' ? (
+          <form onSubmit={handlePasswordSubmit} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+              />
             </div>
-          )}
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">新密码（至少 6 位）</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
 
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="h-9 rounded-lg border border-slate-200 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-            >
-              {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>确认修改</span>
-            </button>
-          </div>
-        </form>
+            {error && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {error}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-9 rounded-lg border border-slate-200 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>确认修改</span>
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleSecuritySubmit} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">当前登录密码</label>
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="验证身份"
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">选择或输入密保问题</label>
+              <select
+                value={SECURITY_QUESTION_PRESETS.includes(question) ? question : '__custom__'}
+                onChange={(e) => {
+                  if (e.target.value !== '__custom__') setQuestion(e.target.value)
+                }}
+                className="mb-1.5 h-8.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+              >
+                {SECURITY_QUESTION_PRESETS.map((q) => (
+                  <option key={q} value={q}>
+                    {q}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder="也可以自定义问题"
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-xs outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">密保答案</label>
+              <input
+                type="text"
+                value={answer}
+                onChange={(e) => setAnswer(e.target.value)}
+                placeholder="忘记密码时用于自助找回"
+                className="h-9 w-full rounded-lg border border-slate-200 px-3 text-sm outline-none focus:border-blue-500"
+              />
+            </div>
+
+            {error && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {error}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-9 rounded-lg border border-slate-200 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>保存密保</span>
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   )

@@ -3,6 +3,7 @@ import type { ResumePhoto, ResumeStyle, SavedResume } from '../types/resume'
 export interface AuthUser {
   id: string
   username: string
+  securityQuestion?: string | null
 }
 
 export class ApiError extends Error {
@@ -41,6 +42,8 @@ export async function registerAccount(payload: {
   username: string
   password: string
   inviteCode?: string
+  securityQuestion?: string
+  securityAnswer?: string
 }): Promise<{ user: AuthUser }> {
   return request('/api/auth/register', {
     method: 'POST',
@@ -53,6 +56,41 @@ export async function loginAccount(payload: {
   password: string
 }): Promise<{ user: AuthUser }> {
   return request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchSecurityQuestionApi(username: string): Promise<{
+  username: string
+  hasSecurityQuestion: boolean
+  securityQuestion: string | null
+  adminResetEnabled: boolean
+}> {
+  return request('/api/auth/forgot/question', {
+    method: 'POST',
+    body: JSON.stringify({ username }),
+  })
+}
+
+export async function resetPasswordApi(payload: {
+  username: string
+  securityAnswer?: string
+  adminResetKey?: string
+  newPassword: string
+}): Promise<void> {
+  await request('/api/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateSecurityQuestionApi(payload: {
+  currentPassword: string
+  securityQuestion: string
+  securityAnswer: string
+}): Promise<{ securityQuestion: string }> {
+  return request('/api/auth/security-question', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
