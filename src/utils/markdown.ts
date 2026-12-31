@@ -131,18 +131,44 @@ export function htmlToMarkdown(html: string): string {
 }
 
 /**
- * Extract a clean filename base from the first H1 heading.
+ * Format a Date as YYYYMMDD (local time).
  */
-export function extractResumeFilename(markdown: string): string {
-  const match = markdown.match(/^#\s+(.+)$/m)
-  if (match && match[1]) {
-    const cleaned = match[1]
+export function formatDateYYYYMMDD(date = new Date()): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}${m}${d}`
+}
+
+/**
+ * Generate a daily sequential resume title: `简历-YYYYMMDD-1`, `简历-YYYYMMDD-2`, ...
+ */
+export function generateDailyResumeTitle(existingTitles: string[], date = new Date()): string {
+  const prefix = `简历-${formatDateYYYYMMDD(date)}-`
+  const used = new Set(existingTitles.map((t) => t.trim()))
+  let seq = 1
+  while (used.has(`${prefix}${seq}`)) {
+    seq++
+  }
+  return `${prefix}${seq}`
+}
+
+/**
+ * Extract a clean filename base for exporting `.md` or `.pdf`.
+ */
+export function extractResumeFilename(markdown: string, preferredTitle?: string): string {
+  const trimmedTitle = preferredTitle?.trim() || ''
+  if (trimmedTitle) {
+    const safeTitle = trimmedTitle.replace(/[\\/:*?"<>|]/g, '').trim()
+    if (safeTitle) return safeTitle
+  }
+  const h1Match = markdown.match(/^#\s+(.+)$/m)
+  if (h1Match?.[1]) {
+    const cleaned = h1Match[1]
       .replace(/[*_`#[\]()]/g, '')
       .replace(/[\\/:*?"<>|]/g, '')
       .trim()
-    if (cleaned) {
-      return `${cleaned}-简历`
-    }
+    if (cleaned) return `${cleaned}-简历`
   }
-  return '我的简历'
+  return `简历-${formatDateYYYYMMDD()}-1`
 }

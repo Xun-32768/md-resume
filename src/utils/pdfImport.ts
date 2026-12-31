@@ -92,6 +92,8 @@ const SECTION_KEYWORDS = new Set([
   '荣誉奖励',
   '证书与奖项',
   '技能证书',
+  '技能/证书',
+  '技能与证书',
   '开源项目',
   '作品集',
   '语言能力',
@@ -126,8 +128,8 @@ const DATE_RANGE_RE =
 const CONTACT_HINT_RE =
   /(@|\b1[3-9]\d[\d-\s]{7,11}\b|电话|手机|邮箱|微信|求职意向|意向岗位|github\.com|gitee\.com|linkedin|现居|城市|籍贯|年龄|学历|男|女|\d{2}岁)/i
 const SENTENCE_END_RE = /[。！？.!?；;]$/
-// Chinese resume bullet lead-in like "项目背景：..." or "SAP 账务处理与月度月结：..."
-const LABEL_COLON_RE = /^([\u4e00-\u9fa5A-Za-z0-9/（）()&·\s]{2,20})[：:](?!\/\/)\s*(.+)$/
+// Chinese resume bullet lead-in like "项目背景：..." or "负责“竹炭产品”市场调研：..."
+const LABEL_COLON_RE = /^([\u4e00-\u9fa5A-Za-z0-9/（）()“”‘’""&·\s]{2,22})[：:](?!\/\/)\s*(.+)$/
 // Excluded standalone labels that are usually header/education metadata, not experience bullets
 const META_LABEL_RE =
   /^(求职意向|意向岗位|求职方向|主修课程|核心课程|专业课程|GPA|绩点|电话|手机|邮箱|地址|现居|籍贯|政治面貌|出生年月|学历|学校|专业|姓名|性别)$/i
@@ -139,7 +141,10 @@ const META_LABEL_RE =
  */
 export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
   const arrayBuffer = await file.arrayBuffer()
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer })
+  const loadingTask = pdfjsLib.getDocument({
+    data: arrayBuffer,
+    fontExtraProperties: true,
+  })
   const pdf = await loadingTask.promise
 
   const allLines: VisualLine[] = []
@@ -198,6 +203,8 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
 
       let isBold = false
       let isItalic = false
+      let isSerifFromFont = false
+      let isSymbolFromFont = false
 
       try {
         if (page.commonObjs.has(fontName)) {
@@ -208,6 +215,9 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
                 bold?: boolean
                 black?: boolean
                 italic?: boolean
+                isSerifFont?: boolean
+                isSymbolicFont?: boolean
+                data?: Uint8Array
                 cssFontInfo?: { fontFamily?: string; fontWeight?: string | number; italicAngle?: number }
               }
             | undefined
@@ -218,12 +228,22 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
             if (fontObj.italic || (fontObj.cssFontInfo?.italicAngle && fontObj.cssFontInfo.italicAngle !== 0)) {
               isItalic = true
             }
+            if (fontObj.isSerifFont) isSerifFromFont = true
+            if (fontObj.isSymbolicFont) isSymbolFromFont = true
+
             const fw = fontObj.cssFontInfo?.fontWeight
             if (fw !== undefined) {
               const numWeight = Number(fw)
-              if ((!Number.isNaN(numWeight) && numWeight >= 600) || /bold|heavy|black|semibold|demi/i.test(String(fw))) {
+              if ((!Number.isNaN(numWeight) && numWeight >= 550) || /bold|heavy|black|semibold|demi/i.test(String(fw))) {
                 isBold = true
               }
+            }
+
+            // Inspect embedded OpenType/TrueType binary OS/2 usWeightClass & head macStyle
+            if (fontObj.data && fontObj.data.byteLength >= 32) {
+              const sfnt = inspectSfntFontWeight(fontObj.data)
+              if (sfnt.isBold) isBold = true
+              if (sfnt.isItalic) isItalic = true
             }
           }
         }
@@ -233,7 +253,7 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
 
       const lower = combinedName.toLowerCase()
       if (
-        /(bold|semibold|demibold|demi|heavy|black|extrabold|ultrabold|simhei|heiti|stheit|msyhbd|msyh-bold|simsunb|simsun,bold|pingfangsc-semibold|pingfangsc-medium|noto.*-b|sourcehan.*-b|w6|w7|w8|w9|\bbd\b|_b\b|-b\b|,b\b|700|800|900)/i.test(
+        /(bold|semibold|demibold|demi|heavy|black|extrabold|ultrabold|simhei|heiti|stheit|msyhbd|msyh-bold|simsunb|simsun,bold|pingfangsc-semibold|pingfangsc-medium|noto.*-b|sourcehan.*-b|w6|w7|w8|w9|\bbd\b|_b\b|-b\b|,b\b|600|700|800|900)/i.test(
           lower
         )
       ) {
@@ -242,8 +262,10 @@ export async function parsePdfResume(file: File): Promise<ParsedPdfResume> {
       if (/(italic|oblique|\bit\b|_i\b|-i\b)/i.test(lower)) {
         isItalic = true
       }
-      const isSymbolFont = /(symbol|wingding|webding|dingbat|zapfdingbats|fontawesome|iconfont)/i.test(lower)
-      const isSerif = /(serif|song|simsun|stsong|fangsong|ming|georgia|times|cambria|kaiti)/i.test(lower)
+      const isSymbolFont =
+        isSymbolFromFont || /(symbol|wingding|webding|dingbat|zapfdingbats|fontawesome|iconfont)/i.test(lower)
+      const isSerif =
+        isSerifFromFont || /(serif|song|simsun|stsong|fangsong|ming|georgia|times|cambria|kaiti)/i.test(lower)
 
       const meta = { isBold, isItalic, isSerif, isSymbolFont }
       fontMetaCache.set(fontName, meta)
@@ -517,43 +539,48 @@ function applyFontContrastBold(pieces: RawTextPiece[]): void {
 // Two-Column Sidebar Detection & Visual Line Grouping
 // =========================================================
 function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): RawTextPiece[][] {
-  if (pieces.length < 20) return [pieces]
+  if (pieces.length < 30) return [pieces]
 
-  const minGutterX = pageWidth * 0.26
+  // A true 2-column sidebar layout must have a clean >=20pt-wide empty vertical corridor
+  // where almost NO characters overlap [gx - 10, gx + 10].
+  const halfGutter = 10
+  const minGutterX = pageWidth * 0.25
   const maxGutterX = pageWidth * 0.44
   let bestGutterX = -1
-  let minCrossings = Infinity
+  let minOverlaps = Infinity
 
   for (let gx = minGutterX; gx <= maxGutterX; gx += 6) {
-    let crossings = 0
+    let overlaps = 0
     let leftCount = 0
     let rightCount = 0
     for (const p of pieces) {
       const x1 = p.x
       const x2 = p.x + p.width
-      if (x1 < gx - 4 && x2 > gx + 4) {
-        crossings++
-      } else if (x2 <= gx + 4) {
+      // Proper interval overlap check: piece touches the vertical corridor [gx - halfGutter, gx + halfGutter]
+      if (x1 < gx + halfGutter && x2 > gx - halfGutter) {
+        overlaps++
+      } else if (x2 <= gx - halfGutter) {
         leftCount++
       } else {
         rightCount++
       }
     }
-    if (leftCount >= 8 && rightCount >= 12 && crossings < minCrossings) {
-      minCrossings = crossings
+    if (leftCount >= 12 && rightCount >= 18 && overlaps < minOverlaps) {
+      minOverlaps = overlaps
       bestGutterX = gx
     }
   }
 
-  if (bestGutterX > 0 && minCrossings <= Math.max(2, Math.floor(pieces.length * 0.04))) {
+  // Strictly require an essentially empty vertical corridor (<= 2% overlapping pieces, e.g. only top full-width header)
+  if (bestGutterX > 0 && minOverlaps <= Math.max(2, Math.floor(pieces.length * 0.02))) {
     const leftPieces: RawTextPiece[] = []
     const rightPieces: RawTextPiece[] = []
     const topFullWidthPieces: RawTextPiece[] = []
 
     const maxY = Math.max(...pieces.map((p) => p.y))
     for (const p of pieces) {
-      const crosses = p.x < bestGutterX - 4 && p.x + p.width > bestGutterX + 4
-      if (crosses && p.y > maxY - 120) {
+      const overlaps = p.x < bestGutterX + halfGutter && p.x + p.width > bestGutterX - halfGutter
+      if (overlaps && p.y > maxY - 120) {
         topFullWidthPieces.push(p)
       } else if (p.x + p.width / 2 <= bestGutterX) {
         leftPieces.push(p)
@@ -562,13 +589,15 @@ function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): Ra
       }
     }
 
+    if (leftPieces.length < 10 || rightPieces.length < 15) return [pieces]
+
     const leftMinY = Math.min(...leftPieces.map((p) => p.y))
     const leftMaxY = Math.max(...leftPieces.map((p) => p.y))
     const rightMinY = Math.min(...rightPieces.map((p) => p.y))
     const rightMaxY = Math.max(...rightPieces.map((p) => p.y))
     const overlap = Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY)
 
-    if (overlap > 180) {
+    if (overlap > 220) {
       const groups: RawTextPiece[][] = []
       if (topFullWidthPieces.length > 0) groups.push(topFullWidthPieces)
       const leftMaxFont = Math.max(...leftPieces.map((p) => p.fontSize))
@@ -583,6 +612,53 @@ function splitTwoColumnIfDetected(pieces: RawTextPiece[], pageWidth: number): Ra
   }
 
   return [pieces]
+}
+
+/**
+ * Inspect OpenType / TrueType binary SFNT font tables (`OS/2` usWeightClass and `head` macStyle)
+ * to reliably detect bold/semibold/italic even when Chrome/Word strips weight suffixes from font names.
+ */
+function inspectSfntFontWeight(data: Uint8Array): { isBold: boolean; isItalic: boolean } {
+  let isBold = false
+  let isItalic = false
+  try {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    if (view.byteLength < 12) return { isBold, isItalic }
+    const numTables = view.getUint16(4, false)
+    if (numTables === 0 || numTables > 100 || 12 + numTables * 16 > view.byteLength) {
+      return { isBold, isItalic }
+    }
+    for (let i = 0; i < numTables; i++) {
+      const recordOffset = 12 + i * 16
+      const tag = String.fromCharCode(
+        view.getUint8(recordOffset),
+        view.getUint8(recordOffset + 1),
+        view.getUint8(recordOffset + 2),
+        view.getUint8(recordOffset + 3)
+      )
+      const offset = view.getUint32(recordOffset + 8, false)
+      const length = view.getUint32(recordOffset + 12, false)
+      if (offset + length > view.byteLength) continue
+
+      if (tag === 'OS/2' && length >= 64) {
+        const usWeightClass = view.getUint16(offset + 4, false)
+        const fsSelection = view.getUint16(offset + 62, false)
+        if (usWeightClass >= 550 || (fsSelection & 0x20) !== 0) {
+          isBold = true
+        }
+        if ((fsSelection & 0x01) !== 0) {
+          isItalic = true
+        }
+      } else if (tag === 'head' && length >= 46) {
+        const macStyle = view.getUint16(offset + 44, false)
+        if ((macStyle & 0x01) !== 0) isBold = true
+        if ((macStyle & 0x02) !== 0) isItalic = true
+      }
+    }
+  } catch {
+    // ignore malformed font bytes
+  }
+  return { isBold, isItalic }
 }
 
 function buildVisualLines(
@@ -1001,7 +1077,7 @@ function ensureLeadInBoldIfFormatted(richText: string, line: VisualLine): string
   if (richText.includes('**')) return richText
   // If the whole line wasn't detected as bold anywhere, bold a clean Chinese/English resume bullet lead-in (`标题：`)
   if (line.boldRatio === 0) {
-    const m = richText.match(/^([\u4e00-\u9fa5A-Za-z0-9/（）()&·\s]{2,18})([：:])(?!\/\/)\s*(.+)$/)
+    const m = richText.match(/^([\u4e00-\u9fa5A-Za-z0-9/（）()“”‘’""&·\s]{2,22})([：:])(?!\/\/)\s*(.+)$/)
     if (m && !META_LABEL_RE.test(m[1].trim())) {
       return `**${m[1].trim()}**${m[2]}${m[3]}`
     }

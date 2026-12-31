@@ -24,7 +24,7 @@ import {
   updateResumeApi,
   type AuthUser,
 } from './utils/api'
-import { extractResumeFilename } from './utils/markdown'
+import { extractResumeFilename, generateDailyResumeTitle } from './utils/markdown'
 
 const EditorPane = lazy(() =>
   import('./components/EditorPane').then((m) => ({ default: m.EditorPane }))
@@ -381,8 +381,9 @@ export function App() {
   const handleCreateResume = useCallback(
     async (params?: { title?: string; markdown?: string }) => {
       try {
+        const autoTitle = generateDailyResumeTitle(resumesRef.current.map((r) => r.title))
         const created = await createResumeApi({
-          title: params?.title,
+          title: autoTitle,
           markdown: params?.markdown,
         })
         setResumesSynced((prev) => [created, ...prev])
@@ -402,8 +403,9 @@ export function App() {
       const source = resumesRef.current.find((r) => r.id === id)
       if (!source) return
       try {
+        const autoTitle = generateDailyResumeTitle(resumesRef.current.map((r) => r.title))
         const copy = await createResumeApi({
-          title: `${source.title}（副本）`,
+          title: autoTitle,
           markdown: source.markdown,
           style: source.style,
           photo: source.photo,
@@ -459,8 +461,9 @@ export function App() {
       toastMessage?: string
     }) => {
       try {
+        const autoTitle = generateDailyResumeTitle(resumesRef.current.map((r) => r.title))
         const created = await createResumeApi({
-          title: payload.title,
+          title: autoTitle,
           markdown: payload.markdown,
           style: payload.style,
           photo: payload.photo,
@@ -469,7 +472,7 @@ export function App() {
         resetHistoryForResume(created.markdown)
         setSaveStatus('saved')
         setActiveResumeId(created.id)
-        showToast(payload.toastMessage || `已导入并创建「${created.title}」`)
+        showToast(payload.toastMessage || `已导入并命名为「${created.title}」`)
       } catch (err) {
         showToast(err instanceof Error ? err.message : '导入失败')
       }
@@ -562,8 +565,7 @@ export function App() {
 
   const handleExportMarkdown = useCallback(() => {
     if (!activeResume) return
-    const baseName = activeResume.title.trim() || extractResumeFilename(activeResume.markdown)
-    const filename = `${baseName.replace(/[\\/:*?"<>|]/g, '')}.md`
+    const filename = `${extractResumeFilename(activeResume.markdown, activeResume.title)}.md`
     const blob = new Blob([activeResume.markdown], { type: 'text/markdown;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -579,7 +581,7 @@ export function App() {
   const handleExportPdf = useCallback(() => {
     if (!activeResume) return
     const prevTitle = document.title
-    document.title = activeResume.title.trim() || extractResumeFilename(activeResume.markdown)
+    document.title = extractResumeFilename(activeResume.markdown, activeResume.title)
     window.print()
     window.setTimeout(() => {
       document.title = prevTitle

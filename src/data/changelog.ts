@@ -12,6 +12,19 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.4.1',
+    date: '2026-12-31',
+    title: '简历按日期自动命名 & 修复 PDF 导入单栏错乱',
+    features: [
+      '新建、复制或导入简历时，自动按「简历-YYYYMMDD-1」格式默认命名（当天多份自动依次递增 -2、-3），导出 PDF / Markdown 同步使用该名称。',
+      '升级 PDF 字体权重底层解析（启用 fontExtraProperties 并读取 OpenType OS/2 字重表），更准确还原 Chrome / Word / WPS 导出 PDF 中的加粗与斜体。',
+    ],
+    fixes: [
+      '修复单栏中文 PDF 导入时被双栏检测误切导致整页左右文字错位拼接的严重问题。',
+      '修复含中文引号的分点标题（如「负责“竹炭产品”市场调研：」）未被识别加粗的问题，并补充「技能/证书」章节关键词识别。',
+    ],
+  },
+  {
     version: '1.4.0',
     date: '2026-12-30',
     title: '照片自由排版、分页边距优化与更新公告',

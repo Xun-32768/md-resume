@@ -249,13 +249,15 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     ).run(userId, rawUsername, passwordHash, now)
 
     const starterId = crypto.randomUUID()
+    const d = new Date(now)
+    const dateStr = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
     db.prepare(
       `INSERT INTO resumes (id, user_id, title, markdown, style_json, photo_json, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`
     ).run(
       starterId,
       userId,
-      `${rawUsername} 的第一份简历`,
+      `简历-${dateStr}-1`,
       STARTER_MARKDOWN,
       JSON.stringify(DEFAULT_STYLE),
       now,
